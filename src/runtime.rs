@@ -25,6 +25,8 @@ struct App {
     http: reqwest::Client,
     token: String,
     key: String,
+    provider: String,
+    tavily_key: Option<String>,
     model: String,
     max_tokens: u32,
     secret: String,
@@ -187,10 +189,16 @@ impl App {
         if let Some(reply) = msg["reply_to_message"]["text"].as_str() {
             current.push_str(&format!("\nQuoted reply to {}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500)));
         }
-        let answer = match self.grok(&state,&current).await {
+        let answer_result = if self.provider == "gemini" {
+            let history = state.turns.iter().map(|(u,a)| json!({"user":u,"assistant":a})).collect::<Vec<_>>();
+            let ambient = state.recent.iter().collect::<Vec<_>>();
+            let input = json!({"previous_exchanges":history,"ambient_group_context":ambient,"current_addressed_message":current});
+            crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input.to_string()).await
+        } else { self.grok(&state,&current).await };
+        let answer = match answer_result {
             Ok(answer) => answer,
             Err(err) => {
-                log::warn!("Grok request failed: {}",err);
+                log::warn!("AI request failed: {}",err);
                 self.send(chat_id,msg_id,"My brain just crashed. Try again in a bit.").await?;
                 return Ok(());
             }
@@ -261,7 +269,13 @@ fn required(key: &str) -> Result<String> {
 }
 pub async fn run() -> Result<()> {
     let token=required("TELOXIDE_TOKEN")?;
-    let key=required("GROK_API_KEY")?;
+    let provider=env::var("AI_PROVIDER").unwrap_or_else(|_| if env::var("GEMINI_API_KEY").map(|v|!v.trim().is_empty()).unwrap_or(false) {"gemini".to_owned()} else {"grok".to_owned()});
+    let (key,model,max_tokens)=match provider.as_str() {
+        "gemini" => (required("GEMINI_API_KEY")?,env::var("GEMINI_MODEL").unwrap_or_else(|_|"gemini-4-hydrogen".to_owned()),env::var("GEMINI_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(2048)),
+        "grok" => (required("GROK_API_KEY")?,env::var("GROK_MODEL").unwrap_or_else(|_|"grok-4.7".to_owned()),env::var("GROK_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(2048)),
+        _ => bail!("AI_PROVIDER must be gemini or grok"),
+    };
+    let tavily_key=env::var("TAVILY_API_KEY").ok().filter(|v|!v.trim().is_empty());
     let raw_secret=required("TELEGRAM_WEBHOOK_SECRET")?;
     // Render-generated secrets are base64. Telegram accepts only letters, digits, _ and -.
     let secret=raw_secret.replace('+',"-").replace('/',"_").trim_end_matches('=').to_owned();
@@ -273,7 +287,7 @@ pub async fn run() -> Result<()> {
     let me=telegram(&http,&token,"getMe",json!({})).await?;
     let bot_id=me["id"].as_i64().context("Missing bot ID")?;
     let username=me["username"].as_str().context("Missing bot username")?.to_owned();
-    let app=Arc::new(App{http,token,key,model:env::var("GROK_MODEL").unwrap_or_else(|_|"grok-4.7".to_owned()),max_tokens:env::var("GROK_MAX_TOKENS").ok().and_then(|v|v.parse().ok()).unwrap_or(2048),secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8)});
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8)});
     let url=format!("{}/webhook",base.trim_end_matches('/'));
     let addr=SocketAddr::from(([0,0,0,0],port));
     let server=Server::try_bind(&addr)?.serve(make_service_fn({
@@ -281,7 +295,7 @@ pub async fn run() -> Result<()> {
         move |_| { let app=app.clone(); async move { Ok::<_,Infallible>(service_fn(move |req|route(req,app.clone()))) } }
     }));
     app.telegram("setWebhook",json!({"url":url,"secret_token":app.secret,"allowed_updates":["message"],"max_connections":8})).await?;
-    log::info!("Momo @{} ready on port {}",app.username,port);
+    log::info!("Momo @{} ready on port {} with {} ({})",app.username,port,app.provider,app.model);
     server.with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
     Ok(())
 }

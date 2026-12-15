@@ -1,4 +1,5 @@
 mod runtime;
+mod gemini;
 mod personality;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

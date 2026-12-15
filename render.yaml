@@ -7,13 +7,15 @@ services:
     envVars:
       - key: TELOXIDE_TOKEN
         sync: false
-      - key: GROK_API_KEY
+      - key: AI_PROVIDER
+        value: gemini
+      - key: GEMINI_API_KEY
         sync: false
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
-      - key: GROK_MODEL
-        value: grok-4.7
-      - key: GROK_MAX_TOKENS
+      - key: GEMINI_MODEL
+        value: gemini-4-hydrogen
+      - key: GEMINI_MAX_TOKENS
         value: "2048"
       - key: RUST_LOG
         value: info
