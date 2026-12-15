@@ -22,11 +22,18 @@ fn valid_url(url:&str)->bool {
 }
 async fn request(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,system:&str,input:&[Value],tools:&[Value])->Result<Value>{
     let mut payload=json!({"model":model,"system_instruction":system,"store":false,"input":input,"generation_config":{"max_output_tokens":max_tokens}});
-    if model=="gemini-4-hydrogen" {payload["generation_config"]["thinking_level"]=json!("low");}
     if !tools.is_empty(){payload["tools"]=json!(tools);}
-    let res=http.post("https://generativelanguage.googleapis.com/v1/interactions").header("x-goog-api-key",key).json(&payload).timeout(Duration::from_secs(65)).send().await.map_err(|_|anyhow!("Gemini transport error"))?;
-    if !res.status().is_success(){bail!("Gemini HTTP {}",res.status());}
-    res.json().await.map_err(|_|anyhow!("Invalid Gemini response"))
+    let res=http.post("https://generativelanguage.googleapis.com/v1beta/interactions").header("x-goog-api-key",key).header("Api-Revision","2026-05-20").json(&payload).timeout(Duration::from_secs(65)).send().await.map_err(|_|anyhow!("Gemini transport error"))?;
+    let status=res.status();
+    let body:Value=res.json().await.map_err(|_|anyhow!("Gemini HTTP {}: invalid JSON response",status))?;
+    if !status.is_success(){
+        // Log only provider status fields, never API keys or conversation data.
+        let code=body["error"]["status"].as_str().or_else(||body["error"]["code"].as_str()).unwrap_or("unknown");
+        let safe_code=if code.len()<=64 && code.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){code}else{"unknown"};
+        bail!("Gemini HTTP {} ({})",status,safe_code);
+    }
+    if body["status"]=="failed"{bail!("Gemini interaction failed (HTTP {})",status);}
+    Ok(body)
 }
 async fn search(http:&reqwest::Client,key:&str,query:&str)->Result<Vec<Value>> {
     let res=http.post("https://api.tavily.com/search").bearer_auth(key).json(&json!({"query":query,"search_depth":"basic","max_results":5,"auto_parameters":false,"include_answer":false,"include_raw_content":false})).timeout(Duration::from_secs(15)).send().await.map_err(|_|anyhow!("Search transport error"))?;
@@ -46,7 +53,7 @@ pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavi
     let system=format!("{}\n{}",crate::personality::SYSTEM_PROMPT,availability);
     let tool=json!({"type":"function","name":"search_web","description":"Search the public web to verify a current or contested claim. Send only a concise public-topic query with no private chat data.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Public topic search keywords, no private identifiers"}},"required":["query"]}});
     let tools=if tavily.is_some(){vec![tool]}else{vec![]};
-    let mut history=vec![json!({"type":"user_input","content":input})];
+    let mut history=vec![json!({"type":"user_input","content":[{"type":"text","text":input}]})];
     let first=request(http,key,model,max_tokens,&system,&history,&tools).await?;
     let mut links=Vec::<String>::new();
     let mut searched=false;
