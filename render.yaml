@@ -12,7 +12,7 @@ services:
       - key: TELEGRAM_WEBHOOK_SECRET
         generateValue: true
       - key: GROK_MODEL
-        value: grok-4-1-fast-non-reasoning
+        value: grok-4.3
       - key: GROK_MAX_TOKENS
         value: "512"
       - key: RUST_LOG
