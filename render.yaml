@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: momo-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TELOXIDE_TOKEN
+        sync: false
+      - key: GROK_API_KEY
+        sync: false
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: GROK_MODEL
+        value: grok-4-1-fast-non-reasoning
+      - key: GROK_MAX_TOKENS
+        value: "512"
+      - key: RUST_LOG
+        value: info
