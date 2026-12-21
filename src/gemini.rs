@@ -55,7 +55,7 @@ async fn request(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,system
     }
     unreachable!("bounded Gemini retry loop always returns")
 }
-async fn search(http:&reqwest::Client,key:&str,query:&str)->Result<Vec<Value>> {
+pub(crate) async fn search(http:&reqwest::Client,key:&str,query:&str)->Result<Vec<Value>> {
     let res=http.post("https://api.tavily.com/search").bearer_auth(key).json(&json!({"query":query,"search_depth":"basic","max_results":5,"auto_parameters":false,"include_answer":false,"include_raw_content":false})).timeout(Duration::from_secs(15)).send().await.map_err(|_|anyhow!("Search transport error"))?;
     if !res.status().is_success(){bail!("Search HTTP {}",res.status());}
     let data:Value=res.json().await.map_err(|_|anyhow!("Invalid search response"))?;

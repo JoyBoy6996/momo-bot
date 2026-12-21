@@ -37,6 +37,8 @@ struct App {
     seen: Mutex<Seen>,
     slots: Semaphore,
     memory: Option<crate::memory::Memory>,
+    cloudflare_account: Option<String>,
+    gemini_fallback: Option<(String,String,u32)>,
 }
 
 fn bounded(s: &str, limit: usize) -> String { s.chars().take(limit).collect() }
@@ -245,9 +247,21 @@ impl App {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
         let input = context_input(&state,&line,quote.as_deref(),long_term);
-        let answer_result = if self.provider == "gemini" {
-            crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await
-        } else { self.grok(&input).await };
+        let answer_result = match self.provider.as_str() {
+            "cloudflare"=>{
+                let account=self.cloudflare_account.as_deref().context("Cloudflare account not configured")?;
+                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await;
+                match (result,&self.gemini_fallback){
+                    (Err(err),Some((key,model,tokens))) if crate::cloudflare::can_fallback(&err)=>{
+                        log::warn!("{}; using explicitly configured Gemini fallback",err);
+                        crate::gemini::reply(&self.http,key,model,*tokens,self.tavily_key.as_deref(),&input).await
+                    }
+                    (result,_)=>result,
+                }
+            }
+            "gemini"=>crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await,
+            _=>self.grok(&input).await,
+        };
         let answer = match answer_result {
             Ok(answer) => answer,
             Err(err) => {
@@ -395,8 +409,17 @@ pub async fn run() -> Result<()> {
     let (key,model,max_tokens)=match provider.as_str() {
         "gemini" => (required("GEMINI_API_KEY")?,env::var("GEMINI_MODEL").unwrap_or_else(|_|"gemini-4-hydrogen".to_owned()),env::var("GEMINI_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(2048)),
         "grok" => (required("GROK_API_KEY")?,env::var("GROK_MODEL").unwrap_or_else(|_|"grok-4.7".to_owned()),env::var("GROK_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(2048)),
-        _ => bail!("AI_PROVIDER must be gemini or grok"),
+        "cloudflare" => (required("CLOUDFLARE_API_TOKEN")?,env::var("CLOUDFLARE_MODEL").unwrap_or_else(|_|crate::cloudflare::DEFAULT_MODEL.to_owned()),env::var("CLOUDFLARE_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(1536).clamp(256,4096)),
+        _ => bail!("AI_PROVIDER must be gemini, cloudflare or grok"),
     };
+    let cloudflare_account=if provider=="cloudflare" {
+        let id=required("CLOUDFLARE_ACCOUNT_ID")?.trim().to_owned();
+        if id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit()){bail!("Invalid CLOUDFLARE_ACCOUNT_ID");}
+        Some(id)
+    }else{None};
+    let gemini_fallback=if provider=="cloudflare" && env::var("CLOUDFLARE_GEMINI_FALLBACK").map_or(false,|v|v.eq_ignore_ascii_case("true")) {
+        Some((required("GEMINI_API_KEY")?,env::var("GEMINI_MODEL").unwrap_or_else(|_|"gemini-4-hydrogen".to_owned()),env::var("GEMINI_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(2048)))
+    }else{None};
     let tavily_key=env::var("TAVILY_API_KEY").ok().filter(|v|!v.trim().is_empty());
     let raw_secret=required("TELEGRAM_WEBHOOK_SECRET")?;
     // Render-generated secrets are base64. Telegram accepts only letters, digits, _ and -.
@@ -417,7 +440,7 @@ pub async fn run() -> Result<()> {
         }
         None=>None,
     };
-    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory});
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback});
     if app.memory.is_some(){
         let app=app.clone();
         tokio::spawn(async move {
