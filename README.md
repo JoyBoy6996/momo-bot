@@ -1,11 +1,11 @@
 # Momo — Telegram group chatbot
 
-Customized Rust fork of [Lyther/momo-bot](https://github.com/Lyther/momo-bot). Powered by Google Gemini by default; xAI Grok remains an optional provider. Politically neutral researcher and fact-checker with live web access; savage, human-like, chronically online personality; occasional profanity, adaptive response length, automatic language matching, serious answers when needed. Text only.
+Customized Rust fork of [Lyther/momo-bot](https://github.com/Lyther/momo-bot). Powered by Google Gemini by default; xAI Grok remains an optional provider. Politically neutral researcher and fact-checker with live web access; witty, chaotic, conversational personality that switches naturally between banter, savage comebacks, debate, research and serious answers; occasional profanity, adaptive response length and automatic language matching. Text only.
 
 ## Behaviour
 - In groups, responds only to its exact Telegram @mention, a reply to its own message, or a command explicitly addressed to it (or sent in reply).
 - Private text chats are supported. Commands: /start, /help, /reset. Other bots, media, and unsolicited messages are ignored for replies.
-- Keeps the last 20 successful user/assistant exchanges and 20 recent ambient text messages per chat in RAM. /reset clears both for the current chat. No database, image processing, or random replies. Live web search uses optional Tavily for Gemini, or native xAI search for Grok.
+- Keeps the last 20 successful user/assistant exchanges and 20 recent ambient text messages per chat in RAM. /reset clears both for the current chat. The current addressed message and any direct quote take priority; older exchanges and ambient messages are optional context only when relevant. Roasting and callbacks to old jokes are not the default. No database, image processing, or random replies. Live web search uses optional Tavily for Gemini, or native xAI search for Grok.
 - Recent group messages are sent as context to the selected AI provider when the bot is addressed. Tell group members about this and obtain appropriate consent before enabling full group visibility. If privacy mode stays enabled, context is limited to messages Telegram delivers.
 - Memory and duplicate tracking are temporary; restarts, free-tier spin-down, and cache eviction lose them. Delivery is best-effort, not exactly-once. The original upstream modules are retained in the repository for reference but are not compiled by the new webhook runtime.
 
