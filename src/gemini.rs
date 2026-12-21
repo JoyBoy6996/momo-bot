@@ -28,12 +28,22 @@ impl std::fmt::Display for GeminiFailure {
     }
 }
 impl std::error::Error for GeminiFailure {}
+#[derive(Debug)]
+struct GeminiTransportFailure;
+impl std::fmt::Display for GeminiTransportFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {write!(f,"Gemini transport error")}
+}
+impl std::error::Error for GeminiTransportFailure {}
+pub fn can_fallback(err:&anyhow::Error)->bool{
+    err.is::<GeminiTransportFailure>() ||
+        err.downcast_ref::<GeminiFailure>().map_or(false,|e|e.status==429||transient(e.status))
+}
 fn transient(status:u16)->bool {matches!(status,500|502|503|504)}
 async fn request(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,system:&str,input:&[Value],tools:&[Value])->Result<Value>{
     let mut payload=json!({"model":model,"system_instruction":system,"store":false,"input":input,"generation_config":{"max_output_tokens":max_tokens}});
     if !tools.is_empty(){payload["tools"]=json!(tools);}
     for attempt in 0..3 {
-        let res=http.post("https://generativelanguage.googleapis.com/v1beta/interactions").header("x-goog-api-key",key).header("Api-Revision","2026-05-20").json(&payload).timeout(Duration::from_secs(40)).send().await.map_err(|_|anyhow!("Gemini transport error"))?;
+        let res=http.post("https://generativelanguage.googleapis.com/v1beta/interactions").header("x-goog-api-key",key).header("Api-Revision","2026-05-20").json(&payload).timeout(Duration::from_secs(40)).send().await.map_err(|_|GeminiTransportFailure)?;
         let status=res.status().as_u16();
         let retry_after=res.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
         let parsed=res.json::<Value>().await;
@@ -131,6 +141,16 @@ pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavi
 mod tests{
  use super::*;
  #[test]fn only_final_text(){assert_eq!(output(&json!({"steps":[{"type":"thought","content":[{"type":"text","text":"hidden"}]},{"type":"model_output","content":[{"type":"text","text":"ok"}]}]})),"ok");}
+ #[test]fn qualifies_for_cross_provider_fallback(){
+    for status in [429,500,502,503,504] {
+        let err:anyhow::Error=GeminiFailure{status,code:"test".into()}.into();
+        assert!(can_fallback(&err));
+    }
+    let invalid:anyhow::Error=GeminiFailure{status:400,code:"test".into()}.into();
+    assert!(!can_fallback(&invalid));
+    let network:anyhow::Error=GeminiTransportFailure.into();
+    assert!(can_fallback(&network));
+ }
  #[test]fn transient_statuses(){assert!(transient(503));assert!(transient(502));assert!(!transient(400));assert!(!transient(429));assert!(!transient(403));}
  #[test]fn safe_links(){assert!(valid_url("https://example.org"));assert!(!valid_url("file:///tmp/x"));assert!(!valid_url("https://example.org\nextra"));}
 }

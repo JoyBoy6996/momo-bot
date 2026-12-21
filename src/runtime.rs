@@ -39,6 +39,7 @@ struct App {
     memory: Option<crate::memory::Memory>,
     cloudflare_account: Option<String>,
     gemini_fallback: Option<(String,String,u32)>,
+    cloudflare_fallback: Option<(String,String,u32)>,
 }
 
 fn bounded(s: &str, limit: usize) -> String { s.chars().take(limit).collect() }
@@ -259,7 +260,16 @@ impl App {
                     (result,_)=>result,
                 }
             }
-            "gemini"=>crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await,
+            "gemini"=>{
+                let result=crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await;
+                match (result,&self.cloudflare_fallback,self.cloudflare_account.as_deref()){
+                    (Err(err),Some((key,model,tokens)),Some(account)) if crate::gemini::can_fallback(&err)=>{
+                        log::warn!("{}; switching to Cloudflare fallback for this reply",err);
+                        crate::cloudflare::reply(&self.http,account,key,model,*tokens,self.tavily_key.as_deref(),&input).await
+                    }
+                    (result,_,_)=>result,
+                }
+            },
             _=>self.grok(&input).await,
         };
         let answer = match answer_result {
@@ -412,7 +422,16 @@ pub async fn run() -> Result<()> {
         "cloudflare" => (required("CLOUDFLARE_API_TOKEN")?,env::var("CLOUDFLARE_MODEL").unwrap_or_else(|_|crate::cloudflare::DEFAULT_MODEL.to_owned()),env::var("CLOUDFLARE_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(1536).clamp(256,4096)),
         _ => bail!("AI_PROVIDER must be gemini, cloudflare or grok"),
     };
-    let cloudflare_account=if provider=="cloudflare" {
+    // Configured Cloudflare credentials enable fallback automatically for a
+    // Gemini primary. Set GEMINI_CLOUDFLARE_FALLBACK=false to disable it.
+    let cloudflare_credentials=env::var("CLOUDFLARE_API_TOKEN").map_or(false,|v|!v.trim().is_empty())
+        && env::var("CLOUDFLARE_ACCOUNT_ID").map_or(false,|v|!v.trim().is_empty());
+    let fallback_enabled=provider=="gemini" && env::var("GEMINI_CLOUDFLARE_FALLBACK")
+        .map_or(cloudflare_credentials,|v|v.eq_ignore_ascii_case("true"));
+    let cloudflare_fallback=if fallback_enabled {
+        Some((required("CLOUDFLARE_API_TOKEN")?,env::var("CLOUDFLARE_MODEL").unwrap_or_else(|_|crate::cloudflare::DEFAULT_MODEL.to_owned()),env::var("CLOUDFLARE_MAX_TOKENS").ok().and_then(|v|v.parse::<u32>().ok()).unwrap_or(1536).clamp(256,4096)))
+    }else{None};
+    let cloudflare_account=if provider=="cloudflare" || cloudflare_fallback.is_some() {
         let id=required("CLOUDFLARE_ACCOUNT_ID")?.trim().to_owned();
         if id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit()){bail!("Invalid CLOUDFLARE_ACCOUNT_ID");}
         Some(id)
@@ -440,7 +459,7 @@ pub async fn run() -> Result<()> {
         }
         None=>None,
     };
-    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback});
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback,cloudflare_fallback});
     if app.memory.is_some(){
         let app=app.clone();
         tokio::spawn(async move {
@@ -460,6 +479,8 @@ pub async fn run() -> Result<()> {
     }));
     app.telegram("setWebhook",json!({"url":url,"secret_token":app.secret,"allowed_updates":["message"],"max_connections":8})).await?;
     log::info!("Momo @{} ready on port {} with {} ({})",app.username,port,app.provider,app.model);
+    if let Some((_,model,_))=&app.cloudflare_fallback {log::info!("Cloudflare fallback enabled ({})",model);}
+    if app.gemini_fallback.is_some(){log::info!("Gemini fallback enabled");}
     server.with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
     Ok(())
 }
