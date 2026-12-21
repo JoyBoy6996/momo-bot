@@ -20,20 +20,40 @@ fn output(body:&Value)->String {
 fn valid_url(url:&str)->bool {
     (url.starts_with("https://")||url.starts_with("http://")) && url.chars().count()<=500 && !url.chars().any(char::is_whitespace)
 }
+#[derive(Debug)]
+struct GeminiFailure { status:u16, code:String }
+impl std::fmt::Display for GeminiFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"Gemini HTTP {} ({})",self.status,self.code)
+    }
+}
+impl std::error::Error for GeminiFailure {}
+fn transient(status:u16)->bool {matches!(status,500|502|503|504)}
 async fn request(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,system:&str,input:&[Value],tools:&[Value])->Result<Value>{
     let mut payload=json!({"model":model,"system_instruction":system,"store":false,"input":input,"generation_config":{"max_output_tokens":max_tokens}});
     if !tools.is_empty(){payload["tools"]=json!(tools);}
-    let res=http.post("https://generativelanguage.googleapis.com/v1beta/interactions").header("x-goog-api-key",key).header("Api-Revision","2026-05-20").json(&payload).timeout(Duration::from_secs(65)).send().await.map_err(|_|anyhow!("Gemini transport error"))?;
-    let status=res.status();
-    let body:Value=res.json().await.map_err(|_|anyhow!("Gemini HTTP {}: invalid JSON response",status))?;
-    if !status.is_success(){
-        // Log only provider status fields, never API keys or conversation data.
-        let code=body["error"]["status"].as_str().or_else(||body["error"]["code"].as_str()).unwrap_or("unknown");
+    for attempt in 0..3 {
+        let res=http.post("https://generativelanguage.googleapis.com/v1beta/interactions").header("x-goog-api-key",key).header("Api-Revision","2026-05-20").json(&payload).timeout(Duration::from_secs(40)).send().await.map_err(|_|anyhow!("Gemini transport error"))?;
+        let status=res.status().as_u16();
+        let retry_after=res.headers().get("retry-after").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok());
+        let parsed=res.json::<Value>().await;
+        if (200..300).contains(&status){
+            let body=parsed.map_err(|_|anyhow!("Invalid Gemini response"))?;
+            if body["status"]=="failed"{bail!("Gemini interaction failed (HTTP {})",status);}
+            return Ok(body);
+        }
+        let code=parsed.as_ref().ok().and_then(|body|body["error"]["status"].as_str().or_else(||body["error"]["code"].as_str())).unwrap_or("unknown");
         let safe_code=if code.len()<=64 && code.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){code}else{"unknown"};
-        bail!("Gemini HTTP {} ({})",status,safe_code);
+        let failure=GeminiFailure{status,code:safe_code.to_owned()};
+        // Do not repeatedly retry quota exhaustion or a slow Retry-After.
+        let retryable=transient(status) || (status==429 && retry_after.map_or(false,|s|s<=8));
+        if attempt<2 && retryable && retry_after.map_or(true,|s|s<=8) {
+            let delay=retry_after.unwrap_or(if attempt==0{1}else{3}).max(1);
+            log::warn!("{}; retrying in {}s ({}/2)",failure,delay,attempt+1);
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }else{return Err(failure.into());}
     }
-    if body["status"]=="failed"{bail!("Gemini interaction failed (HTTP {})",status);}
-    Ok(body)
+    unreachable!("bounded Gemini retry loop always returns")
 }
 async fn search(http:&reqwest::Client,key:&str,query:&str)->Result<Vec<Value>> {
     let res=http.post("https://api.tavily.com/search").bearer_auth(key).json(&json!({"query":query,"search_depth":"basic","max_results":5,"auto_parameters":false,"include_answer":false,"include_raw_content":false})).timeout(Duration::from_secs(15)).send().await.map_err(|_|anyhow!("Search transport error"))?;
@@ -54,7 +74,21 @@ pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavi
     let tool=json!({"type":"function","name":"search_web","description":"Search the public web to verify a current or contested claim. Send only a concise public-topic query with no private chat data.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Public topic search keywords, no private identifiers"}},"required":["query"]}});
     let tools=if tavily.is_some(){vec![tool]}else{vec![]};
     let mut history=vec![json!({"type":"user_input","content":[{"type":"text","text":input}]})];
-    let first=request(http,key,model,max_tokens,&system,&history,&tools).await?;
+    // A fallback is opt-in, using the same Gemini key. Never switch to a paid
+    // provider or hard-code a model that may not be available to this project.
+    let fallback=std::env::var("GEMINI_FALLBACK_MODEL").ok().map(|v|v.trim().to_owned()).filter(|v|!v.is_empty()&&v.as_str()!=model);
+    let mut active_model=model;
+    let first=match request(http,key,active_model,max_tokens,&system,&history,&tools).await {
+        Ok(body)=>body,
+        Err(err)=>{
+            let can_fallback=err.downcast_ref::<GeminiFailure>().map_or(false,|e|transient(e.status)||e.status==429);
+            if !can_fallback {return Err(err);}
+            let Some(other)=fallback.as_deref() else{return Err(err)};
+            log::warn!("Primary Gemini model unavailable; using configured fallback");
+            active_model=other;
+            request(http,key,active_model,max_tokens,&system,&history,&tools).await?
+        }
+    };
     let mut links=Vec::<String>::new();
     let mut searched=false;
     let mut failed=false;
@@ -82,7 +116,7 @@ pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavi
             }else{if !searched {failed=true;} json!({"error":"Search unavailable, invalid, or per-reply limit reached."})};
             history.push(json!({"type":"function_result","name":name,"call_id":id,"result":[{"type":"text","text":result.to_string()}]}));
         }
-        request(http,key,model,max_tokens,&system,&history,&tools).await?
+        request(http,key,active_model,max_tokens,&system,&history,&tools).await?
     };
     let answer=output(&body);
     if answer.trim().is_empty(){bail!("Gemini returned no text");}
@@ -97,5 +131,6 @@ pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavi
 mod tests{
  use super::*;
  #[test]fn only_final_text(){assert_eq!(output(&json!({"steps":[{"type":"thought","content":[{"type":"text","text":"hidden"}]},{"type":"model_output","content":[{"type":"text","text":"ok"}]}]})),"ok");}
+ #[test]fn transient_statuses(){assert!(transient(503));assert!(transient(502));assert!(!transient(400));assert!(!transient(429));assert!(!transient(403));}
  #[test]fn safe_links(){assert!(valid_url("https://example.org"));assert!(!valid_url("file:///tmp/x"));assert!(!valid_url("https://example.org\nextra"));}
 }

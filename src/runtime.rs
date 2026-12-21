@@ -20,6 +20,7 @@ struct Seen {
     pending: HashSet<i64>,
     done: HashSet<i64>,
     order: VecDeque<i64>,
+    retries: HashMap<i64,u8>,
 }
 struct App {
     http: reqwest::Client,
@@ -139,9 +140,32 @@ impl App {
     async fn telegram(&self, method: &str, data: Value) -> Result<Value> {
         telegram(&self.http, &self.token, method, data).await
     }
-    async fn send(&self, chat_id: i64, msg_id: i64, text: &str) -> Result<()> {
-        self.telegram("sendMessage", json!({"chat_id":chat_id,"text":bounded(text,4000),"reply_parameters":{"message_id":msg_id,"allow_sending_without_reply":true}})).await?;
-        Ok(())
+    async fn send(&self, chat_id: i64, msg_id: i64, thread: Option<i64>, text: &str) -> Result<()> {
+        let mut payload=message_payload(chat_id,msg_id,thread,text);
+        let mut removed_reply=false;
+        let mut waited=false;
+        loop {
+            match self.telegram("sendMessage",payload.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(err) => {
+                    let Some(failure)=err.downcast_ref::<TelegramFailure>() else{return Err(err)};
+                    if failure.status==400 && failure.reason=="reply target missing" && !removed_reply {
+                        // Retry within the same topic, never silently move a topic reply to General.
+                        if let Some(obj)=payload.as_object_mut(){obj.remove("reply_parameters");}
+                        removed_reply=true;
+                        continue;
+                    }
+                    if failure.status==429 && !waited {
+                        if let Some(seconds)=failure.retry_after.filter(|n|*n<=8) {
+                            waited=true;
+                            tokio::time::sleep(Duration::from_secs(seconds.max(1))).await;
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
     }
     async fn chat_state(&self, id: i64) -> Option<Arc<Mutex<Chat>>> {
         let mut chats = self.chats.lock().await;
@@ -175,6 +199,7 @@ impl App {
         let Some(text) = msg["text"].as_str() else { return Ok(()) };
         let Some(chat_id) = msg["chat"]["id"].as_i64() else { return Ok(()) };
         let Some(msg_id) = msg["message_id"].as_i64() else { return Ok(()) };
+        let thread=if msg["is_topic_message"]==true {msg["message_thread_id"].as_i64().filter(|id|*id>1)}else{None};
         let addressed = targets(msg,text,self.bot_id,&self.username);
         let Some(state) = self.chat_state(chat_id).await else { return Ok(()) };
         let mut state = state.lock().await;
@@ -187,16 +212,16 @@ impl App {
         if let Some(cmd) = command(text,&self.username) {
             if !addressed { return Ok(()); }
             match cmd.as_str() {
-                "/start" => self.send(chat_id,msg_id,"Momo here. Mention me or reply whenever you want to chat.").await?,
+                "/start" => self.send(chat_id,msg_id,thread,"Momo here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
                         "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember basic chat profiles in the configured private backup channel."
                     }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
-                    self.send(chat_id,msg_id,help).await?;
+                    self.send(chat_id,msg_id,thread,help).await?;
                 },
                 "/reset" => {
                     state.turns.clear(); state.recent.clear();
-                    self.send(chat_id,msg_id,"Recent chat cleared. Long-term profiles are unchanged.").await?;
+                    self.send(chat_id,msg_id,thread,"Recent chat cleared. Long-term profiles are unchanged.").await?;
                 }
                 _ => {}
             }
@@ -210,7 +235,7 @@ impl App {
         if kind!="private" && msg["sender_chat"].is_null() {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
                 if let Some(reply)=memory.handle(&self.http,&self.token,chat_id,user,msg,text,&self.username).await? {
-                    self.send(chat_id,msg_id,&reply).await?;
+                    self.send(chat_id,msg_id,thread,&reply).await?;
                     return Ok(());
                 }
                 long_term=memory.context(chat_id,user).await;
@@ -227,11 +252,11 @@ impl App {
             Ok(answer) => answer,
             Err(err) => {
                 log::warn!("AI request failed: {}",err);
-                self.send(chat_id,msg_id,"My brain just crashed. Try again in a bit.").await?;
+                self.send(chat_id,msg_id,thread,"My AI server is busy. Try again in a bit.").await?;
                 return Ok(());
             }
         };
-        self.send(chat_id,msg_id,&answer).await?;
+        self.send(chat_id,msg_id,thread,&answer).await?;
         let remembered = match quote {
             Some(quoted) => format!("{}\nQuoted reply: {}",line,quoted),
             None => line.clone(),
@@ -241,12 +266,63 @@ impl App {
         Ok(())
     }
 }
+#[derive(Debug)]
+struct TelegramFailure {
+    method: String,
+    status: u16,
+    reason: &'static str,
+    retry_after: Option<u64>,
+}
+impl std::fmt::Display for TelegramFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"Telegram {} HTTP {} ({})",self.method,self.status,self.reason)
+    }
+}
+impl std::error::Error for TelegramFailure {}
+impl TelegramFailure {
+    fn permanent(&self)->bool {matches!(self.status,400|401|403|404)}
+}
+fn telegram_reason(description:&str)->&'static str {
+    let d=description.to_ascii_lowercase();
+    if d.contains("message thread not found") || d.contains("topic_closed") || d.contains("topic closed") {"topic unavailable"}
+    else if d.contains("message to be replied not found") || d.contains("reply message not found") || d.contains("reply_to_message not found") || d.contains("reply message is not found") {"reply target missing"}
+    else if d.contains("chat not found") || d.contains("peer_id_invalid") {"chat not found"}
+    else if d.contains("not enough rights") || d.contains("chat_write_forbidden") || d.contains("chat_send_plain_forbidden") || d.contains("bot was kicked") || d.contains("bot is not a member") || d.contains("bot was blocked") || d.contains("have no rights") || d.contains("not allowed to send") {"bot cannot send to chat"}
+    else if d.contains("message is too long") || d.contains("message_too_long") {"message too long"}
+    else if d.contains("message text is empty") || d.contains("text must be non-empty") {"empty message"}
+    else if d.contains("group chat was upgraded") || d.contains("migrate") {"chat migrated"}
+    else if d.contains("too many requests") || d.contains("retry after") {"rate limited"}
+    else if d.contains("can't parse") || d.contains("can't find end") {"invalid message formatting"}
+    else if d.contains("unauthorized") {"unauthorized"}
+    else {"unclassified provider error"}
+}
+fn message_payload(chat_id:i64,msg_id:i64,thread:Option<i64>,text:&str)->Value{
+    let mut units=0usize;
+    let clipped:String=text.chars().take_while(|ch| {
+        units+=ch.len_utf16(); units<=4000
+    }).collect();
+    let content=if clipped.trim().is_empty() {"Sorry, I got an empty answer."}else{clipped.as_str()};
+    let mut payload=json!({"chat_id":chat_id,"text":content,"reply_parameters":{"message_id":msg_id,"allow_sending_without_reply":true}});
+    if let Some(id)=thread {payload["message_thread_id"]=json!(id);}
+    payload
+}
 pub(crate) async fn telegram(http: &reqwest::Client, token: &str, method: &str, data: Value) -> Result<Value> {
     let res = http.post(format!("https://api.telegram.org/bot{}/{}",token,method)).json(&data)
         .send().await.map_err(|_| anyhow!("Telegram {} transport error",method))?;
-    if !res.status().is_success() { bail!("Telegram {} HTTP {}",method,res.status()); }
-    let body: Value = res.json().await.map_err(|_| anyhow!("Invalid Telegram response"))?;
-    if body["ok"] != true { bail!("Telegram {} rejected request",method); }
+    let status=res.status();
+    let body: Value = match res.json().await {
+        Ok(body)=>body,
+        Err(_) if !status.is_success()=>return Err(TelegramFailure{method:method.to_owned(),status:status.as_u16(),reason:"invalid error response",retry_after:None}.into()),
+        Err(_)=>bail!("Invalid Telegram response"),
+    };
+    if !status.is_success() || body["ok"] != true {
+        let code=body["error_code"].as_u64().and_then(|v|u16::try_from(v).ok()).filter(|v|*v>=400&&*v<=599).unwrap_or(status.as_u16());
+        return Err(TelegramFailure{
+            method:method.to_owned(),status:code,
+            reason:telegram_reason(body["description"].as_str().unwrap_or("")),
+            retry_after:body["parameters"]["retry_after"].as_u64()
+        }.into());
+    }
     Ok(body["result"].clone())
 }
 fn response(code: StatusCode) -> Response<Body> {
@@ -282,8 +358,22 @@ async fn route(mut req: Request<Body>, app: Arc<App>) -> Result<Response<Body>, 
     seen.pending.remove(&id);
     if let Err(err) = result {
         log::warn!("Update processing failed: {}",err);
-        return Ok(response(StatusCode::SERVICE_UNAVAILABLE));
+        let permanent=err.downcast_ref::<TelegramFailure>().map_or(false,TelegramFailure::permanent);
+        // Telegram retries every non-2xx webhook response. A known permanent
+        // rejection should be acknowledged, not regenerate the AI response forever.
+        if !permanent {
+            if seen.retries.len()>=MAX_SEEN && !seen.retries.contains_key(&id) {
+                // Under overload, acknowledge instead of growing an unbounded retry map.
+                log::warn!("Update retry budget full; dropping failed update");
+            }else{
+                let count=seen.retries.entry(id).or_insert(0);
+                *count=count.saturating_add(1);
+                if *count<3 {return Ok(response(StatusCode::SERVICE_UNAVAILABLE));}
+                log::warn!("Update retry limit reached; dropping failed update");
+            }
+        }
     }
+    seen.retries.remove(&id);
     seen.done.insert(id);
     seen.order.push_back(id);
     if seen.order.len()>MAX_SEEN {
@@ -394,6 +484,19 @@ mod tests {
         assert!(without_quote["quoted_reply"].is_null());
         assert_eq!(chat.turns.len(),1);
         assert_eq!(chat.recent.len(),1);
+    }
+    #[test] fn telegram_delivery_errors() {
+        assert_eq!(telegram_reason("Bad Request: message to be replied not found"),"reply target missing");
+        assert_eq!(telegram_reason("Bad Request: message thread not found"),"topic unavailable");
+        assert_eq!(telegram_reason("Forbidden: bot was blocked by the user"),"bot cannot send to chat");
+        assert_eq!(telegram_reason("private chat text should not be logged"),"unclassified provider error");
+        let failure=TelegramFailure{method:"sendMessage".into(),status:400,reason:"reply target missing",retry_after:None};
+        assert!(failure.permanent());
+        let p=message_payload(-1001,42,Some(9),&"😀".repeat(4000));
+        assert_eq!(p["text"].as_str().unwrap().encode_utf16().count(),4000);
+        assert_eq!(p["message_thread_id"],9);
+        assert_eq!(p["reply_parameters"]["message_id"],42);
+        assert!(message_payload(1,2,None,"   ")["text"].as_str().unwrap().trim().len()>0);
     }
     #[test] fn commands_and_memory() {
         assert_eq!(command("/help@MOMO_BOT","momo_bot").as_deref(),Some("/help"));
