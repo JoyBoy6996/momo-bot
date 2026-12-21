@@ -179,13 +179,18 @@ impl App {
         let Some(state) = self.chat_state(chat_id).await else { return Ok(()) };
         let mut state = state.lock().await;
         let line = format!("{}: {}",sender(msg),bounded(text,1500));
+        if kind!="private" && msg["sender_chat"].is_null() {
+            if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
+                memory.observe(chat_id,user,msg,text,&self.username).await;
+            }
+        }
         if let Some(cmd) = command(text,&self.username) {
             if !addressed { return Ok(()); }
             match cmd.as_str() {
                 "/start" => self.send(chat_id,msg_id,"Momo here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
-                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Group admins can say 'enable group memory'. Members can say 'remember me' to opt in, then share chat preferences. Say 'stop remembering me' to withdraw."
+                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember basic chat profiles in the configured private backup channel."
                     }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
                     self.send(chat_id,msg_id,help).await?;
                 },

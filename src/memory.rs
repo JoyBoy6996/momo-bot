@@ -187,95 +187,86 @@ impl Memory {
             None=>Value::Null
         }
     }
-    // Explicit preferences only. No ambient profiling, political beliefs, health
-    // details, raw transcripts, or AI-generated judgments of a person.
+    // Learn basic identity and explicitly expressed everyday preferences from
+    // messages Telegram delivers. No sensitive traits or raw transcripts.
+    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str) {
+        let mention=format!("@{}",bot_username);
+        let cleaned=text.split_whitespace().filter(|word|!word.eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
+        let mut s=self.state.lock().await;
+        observe_profile(&mut s.archive,chat,user,msg,&cleaned);
+    }
+    // Optional group customization only; no enable or member enrollment step.
     pub async fn handle(&self,http:&Client,token:&str,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str)->Result<Option<String>>{
         let mention=format!("@{}",bot_username);
         let cleaned=text.split_whitespace().filter(|word|!word.eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
         let lower=cleaned.trim().to_lowercase();
-        let group_action=matches!(lower.as_str(),"enable group memory"|"disable group memory"|"clear group jokes") || lower.starts_with("group personality: ") || lower.starts_with("group joke: ");
-        if group_action {
-            let admins=api(http,token,"getChatAdministrators",json!({"chat_id":chat})).await?;
-            if !admins.as_array().map_or(false,|a|a.iter().any(|m|m["user"]["id"].as_i64()==Some(user))) {
-                return Ok(Some("Only group admins can change group memory.".to_owned()));
-            }
-            let mut s=self.state.lock().await;
-            if lower=="disable group memory" {
-                s.archive.groups.remove(&chat);
-                drop(s);
-                self.save(http,token).await?;
-                return Ok(Some("Group memory disabled and removed from the latest backup. Ask the channel owner to remove any undeletable older copies.".to_owned()));
-            }
-            if lower=="enable group memory" {
-                if !s.archive.groups.contains_key(&chat) && s.archive.groups.len()>=MAX_GROUPS {return Ok(Some("Group memory limit reached.".to_owned()));}
-                s.archive.groups.entry(chat).or_insert_with(||Group{name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),personality:"mixed".to_owned(),inside_jokes:Vec::new(),members:BTreeMap::new()});
-                drop(s);
-                self.save(http,token).await?;
-                return Ok(Some("Long-term memory is enabled. Members can opt in by mentioning me and saying 'remember me'. I store only their shared chat preferences in a private backup channel and send relevant preferences to the AI provider. To withdraw, say 'stop remembering me'. No sensitive details or chat transcripts are backed up.".to_owned()));
-            }
-            if lower=="clear group jokes" || lower.starts_with("group joke: ") {
-                let Some(g)=s.archive.groups.get_mut(&chat) else{return Ok(Some("Enable group memory first.".to_owned()));};
-                if lower=="clear group jokes" {g.inside_jokes.clear();}
-                else {
-                    let joke=cleaned.split_once(':').map(|(_,v)|v.trim()).unwrap_or("");
-                    if !valid_joke(joke){return Ok(Some("Use a short non-personal group catchphrase (no handles, numbers, links or private details).".to_owned()));}
-                    if g.inside_jokes.len()>=8 {return Ok(Some("Eight group jokes maximum; clear group jokes first.".to_owned()));}
-                    if !g.inside_jokes.iter().any(|j|j.as_str()==joke){g.inside_jokes.push(joke.to_owned());}
-                }
-                drop(s);
-                self.save(http,token).await?;
-                return Ok(Some("Group jokes updated.".to_owned()));
-            }
-            let vibe=lower.strip_prefix("group personality: ").unwrap_or("").trim();
-            if !VIBES.contains(&vibe){return Ok(Some(format!("Choose a group personality: {}.",VIBES.join(", "))));}
-            let Some(g)=s.archive.groups.get_mut(&chat) else{return Ok(Some("Ask a group admin to enable group memory first.".to_owned()));};
-            g.personality=vibe.to_owned();
-            drop(s);
-            self.save(http,token).await?;
-            return Ok(Some("Group personality saved.".to_owned()));
+        let group_action=lower=="clear group jokes" || lower.starts_with("group personality: ") || lower.starts_with("group joke: ");
+        if !group_action {return Ok(None);}
+        let admins=api(http,token,"getChatAdministrators",json!({"chat_id":chat})).await?;
+        if !admins.as_array().map_or(false,|a|a.iter().any(|m|m["user"]["id"].as_i64()==Some(user))) {
+            return Ok(Some("Only group admins can change group memory settings.".to_owned()));
         }
         let mut s=self.state.lock().await;
-        let Some(g)=s.archive.groups.get_mut(&chat) else {
-            return Ok(if lower=="remember me" {Some("Ask a group admin to enable group memory first.".to_owned())}else{None});
-        };
-        if lower=="stop remembering me" {
-            g.members.remove(&user);
-            drop(s);
-            self.save(http,token).await?;
-            return Ok(Some("Your profile is removed from the latest backup. Ask the channel owner to remove any undeletable older copies.".to_owned()));
-        }
-        if lower=="remember me" {
-            if !g.members.contains_key(&user) && g.members.len()>=MAX_MEMBERS {return Ok(Some("Member memory limit reached.".to_owned()));}
-            let m=g.members.entry(user).or_default();
-            refresh(m,msg);
-            drop(s);
-            self.save(http,token).await?;
-            return Ok(Some("I'll remember your ID and chat preferences across restarts. Try 'my language is Telugu', 'my interests are gaming and technology', or 'my humour is savage' when talking to me.".to_owned()));
-        }
-        // Update the display name without changing the permanent numeric key.
+        let Some(g)=s.archive.groups.get_mut(&chat) else{return Ok(Some("Group memory limit reached.".to_owned()));};
         g.name=clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120);
-        let Some(m)=g.members.get_mut(&user) else {return Ok(None)};
-        refresh(m,msg);
-        let preference=lower.strip_prefix("remember ").unwrap_or(&lower);
-        if let Some(v)=preference.strip_prefix("my language is ") {
-            let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
-            if LANGUAGES.contains(&v){m.language=v.to_owned();return Ok(Some("Language preference remembered.".to_owned()));}
+        if lower=="clear group jokes" || lower.starts_with("group joke: ") {
+            if lower=="clear group jokes" {g.inside_jokes.clear();}
+            else {
+                let joke=cleaned.split_once(':').map(|(_,v)|v.trim()).unwrap_or("");
+                if !valid_joke(joke){return Ok(Some("Use a short non-personal group catchphrase (no handles, numbers, links or private details).".to_owned()));}
+                if g.inside_jokes.len()>=8 {return Ok(Some("Eight group jokes maximum; clear group jokes first.".to_owned()));}
+                if !g.inside_jokes.iter().any(|j|j.as_str()==joke){g.inside_jokes.push(joke.to_owned());}
+            }
+            drop(s);
+            self.save(http,token).await?;
+            return Ok(Some("Group jokes updated.".to_owned()));
         }
-        if let Some(v)=preference.strip_prefix("my humour is ").or_else(||preference.strip_prefix("my humor is ")) {
-            let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
-            if HUMOUR.contains(&v){m.humour=v.to_owned();return Ok(Some("Humour preference remembered.".to_owned()));}
-        }
-        if let Some(v)=preference.strip_prefix("my interests are ").or_else(||preference.strip_prefix("i like ")) {
-            for item in v.split(|c:char|!c.is_ascii_alphabetic()){
+        let vibe=lower.strip_prefix("group personality: ").unwrap_or("").trim();
+        if !VIBES.contains(&vibe){return Ok(Some(format!("Choose a group personality: {}.",VIBES.join(", "))));}
+        g.personality=vibe.to_owned();
+        drop(s);
+        self.save(http,token).await?;
+        Ok(Some("Group personality saved.".to_owned()))
+    }
+
+}
+fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str) {
+    if chat>=0 || user<=0 {return;}
+    if !archive.groups.contains_key(&chat) && archive.groups.len()>=MAX_GROUPS {return;}
+    let g=archive.groups.entry(chat).or_insert_with(||Group{
+        name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),
+        personality:"mixed".into(),inside_jokes:Vec::new(),members:BTreeMap::new()
+    });
+    g.name=clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120);
+    if !g.members.contains_key(&user) && g.members.len()>=MAX_MEMBERS {return;}
+    let m=g.members.entry(user).or_default();
+    refresh(m,msg);
+    let lower=text.trim().to_lowercase();
+    let preference=lower.strip_prefix("remember ").unwrap_or(&lower);
+    if let Some(v)=preference.strip_prefix("my language is ").or_else(||preference.strip_prefix("i prefer speaking ")) {
+        let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
+        if LANGUAGES.contains(&v){m.language=v.to_owned();}
+    }
+    if let Some(v)=preference.strip_prefix("my humour is ").or_else(||preference.strip_prefix("my humor is ")).or_else(||preference.strip_prefix("i prefer humour ")) {
+        let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
+        if HUMOUR.contains(&v){m.humour=v.to_owned();}
+    }
+    if matches!(preference,"don't roast me"|"dont roast me"|"do not roast me"|"no roasts") {m.humour="no roasts".into();}
+    if let Some(v)=preference.strip_prefix("my interests are ").or_else(||preference.strip_prefix("i like ")).or_else(||preference.strip_prefix("i love ")) {
+        // Accept only a short list of neutral interest names, not a sentence
+        // that could be quoting, joking about, or discussing another person.
+        let words=v.split(|c:char|!c.is_ascii_alphabetic()).filter(|v|!v.is_empty()).collect::<Vec<_>>();
+        if !words.is_empty() && words.len()<=12 && words.iter().all(|w|*w=="and" || INTERESTS.contains(w)) {
+            for item in words {
                 if INTERESTS.contains(&item) && !m.interests.iter().any(|i|i.as_str()==item){m.interests.push(item.to_owned());}
             }
-            if preference.starts_with("my interests are "){return Ok(Some("Supported interests remembered.".to_owned()));}
         }
-        Ok(None)
     }
 }
 fn refresh(m:&mut Member,msg:&Value) {
-    m.nickname=clip(msg["from"]["first_name"].as_str().unwrap_or("member"),80);
+    let first=msg["from"]["first_name"].as_str().unwrap_or("member");
+    let last=msg["from"]["last_name"].as_str().unwrap_or("");
+    m.nickname=clip(format!("{} {}",first,last).trim(),80);
     m.username=clip(msg["from"]["username"].as_str().unwrap_or(""),80);
 }
 
@@ -297,6 +288,17 @@ mod tests {
         assert!(restored.validate(43).is_err());
     }
     #[test]fn joke_validation(){assert!(valid_joke("The floor is lava!"));assert!(!valid_joke("@member 123"));assert!(!valid_joke("https://example.org"));}
+    #[test]fn automatic_profile_without_enrollment(){
+        let mut a=Archive::empty(42);
+        let msg=json!({"chat":{"title":"Test"},"from":{"first_name":"One"}});
+        observe_profile(&mut a,-1001,7,&msg,"I like gaming and technology");
+        assert_eq!(a.groups[&-1001].members[&7].interests,vec!["gaming".to_owned(),"technology".to_owned()]);
+        observe_profile(&mut a,-1001,7,&json!({"chat":{"title":"Test"},"from":{"first_name":"Two"}}),"don't roast me");
+        assert_eq!(a.groups[&-1001].members[&7].nickname,"Two");
+        assert_eq!(a.groups[&-1001].members[&7].humour,"no roasts");
+        observe_profile(&mut a,-1002,7,&msg,"hello");
+        assert!(a.groups[&-1002].members[&7].interests.is_empty());
+    }
     #[test]fn invalid_snapshot_rejected(){
         let mut a=Archive::empty(42);
         a.version=2;
