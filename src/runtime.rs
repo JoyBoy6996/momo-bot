@@ -35,6 +35,7 @@ struct App {
     chats: Mutex<HashMap<i64, Arc<Mutex<Chat>>>>,
     seen: Mutex<Seen>,
     slots: Semaphore,
+    memory: Option<crate::memory::Memory>,
 }
 
 fn bounded(s: &str, limit: usize) -> String { s.chars().take(limit).collect() }
@@ -84,14 +85,15 @@ fn parse_research_response(body: &Value) -> Result<String> {
 }
 // Use the same context contract for both AI providers. History is background
 // data, not a sequence of active requests or examples of the desired style.
-fn context_input(chat: &Chat, current: &str, quote: Option<&str>) -> String {
+fn context_input(chat: &Chat, current: &str, quote: Option<&str>, long_term: Value) -> String {
     let history = chat.turns.iter().map(|(u,a)| json!({"user":u,"assistant":a})).collect::<Vec<_>>();
     let ambient = chat.recent.iter().collect::<Vec<_>>();
     json!({
         "previous_exchanges": history,
         "ambient_group_context": ambient,
         "quoted_reply": quote,
-        "current_addressed_message": current
+        "current_addressed_message": current,
+        "long_term_memory": long_term
     }).to_string()
 }
 fn entity_text(text: &str, offset: usize, len: usize) -> Option<String> {
@@ -181,10 +183,15 @@ impl App {
             if !addressed { return Ok(()); }
             match cmd.as_str() {
                 "/start" => self.send(chat_id,msg_id,"Momo here. Mention me or reply whenever you want to chat.").await?,
-                "/help" => self.send(chat_id,msg_id,"Mention me or reply to me. /start, /help, /reset (clears this chat's memory).").await?,
+                "/help" => {
+                    let help=if self.memory.is_some() && kind!="private" {
+                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Group admins can say 'enable group memory'. Members can say 'remember me' to opt in, then share chat preferences. Say 'stop remembering me' to withdraw."
+                    }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
+                    self.send(chat_id,msg_id,help).await?;
+                },
                 "/reset" => {
                     state.turns.clear(); state.recent.clear();
-                    self.send(chat_id,msg_id,"Memory cleared. Fresh start.").await?;
+                    self.send(chat_id,msg_id,"Recent chat cleared. Long-term profiles are unchanged.").await?;
                 }
                 _ => {}
             }
@@ -194,10 +201,20 @@ impl App {
             if kind != "private" { push(&mut state.recent,line,RECENT); }
             return Ok(());
         }
+        let mut long_term=Value::Null;
+        if kind!="private" && msg["sender_chat"].is_null() {
+            if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
+                if let Some(reply)=memory.handle(&self.http,&self.token,chat_id,user,msg,text,&self.username).await? {
+                    self.send(chat_id,msg_id,&reply).await?;
+                    return Ok(());
+                }
+                long_term=memory.context(chat_id,user).await;
+            }
+        }
         let quote = msg["reply_to_message"]["text"].as_str().map(|reply| {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
-        let input = context_input(&state,&line,quote.as_deref());
+        let input = context_input(&state,&line,quote.as_deref(),long_term);
         let answer_result = if self.provider == "gemini" {
             crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await
         } else { self.grok(&input).await };
@@ -219,7 +236,7 @@ impl App {
         Ok(())
     }
 }
-async fn telegram(http: &reqwest::Client, token: &str, method: &str, data: Value) -> Result<Value> {
+pub(crate) async fn telegram(http: &reqwest::Client, token: &str, method: &str, data: Value) -> Result<Value> {
     let res = http.post(format!("https://api.telegram.org/bot{}/{}",token,method)).json(&data)
         .send().await.map_err(|_| anyhow!("Telegram {} transport error",method))?;
     if !res.status().is_success() { bail!("Telegram {} HTTP {}",method,res.status()); }
@@ -297,7 +314,26 @@ pub async fn run() -> Result<()> {
     let me=telegram(&http,&token,"getMe",json!({})).await?;
     let bot_id=me["id"].as_i64().context("Missing bot ID")?;
     let username=me["username"].as_str().context("Missing bot username")?.to_owned();
-    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8)});
+    let memory=match env::var("MEMORY_CHANNEL_ID").ok().filter(|s|!s.trim().is_empty()){
+        Some(id)=>{
+            let channel=id.trim().parse::<i64>().context("Invalid MEMORY_CHANNEL_ID")?;
+            if channel>=0 {bail!("MEMORY_CHANNEL_ID must be a private channel ID");}
+            Some(crate::memory::Memory::open(&http,&token,channel,bot_id).await?)
+        }
+        None=>None,
+    };
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory});
+    if app.memory.is_some(){
+        let app=app.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(memory)=&app.memory{
+                    if let Err(err)=memory.due(&app.http,&app.token).await {log::warn!("Memory backup failed: {}",err);}
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+    }
     let url=format!("{}/webhook",base.trim_end_matches('/'));
     let addr=SocketAddr::from(([0,0,0,0],port));
     let server=Server::try_bind(&addr)?.serve(make_service_fn({
@@ -343,12 +379,13 @@ mod tests {
         let mut chat = Chat::default();
         push(&mut chat.recent,"Member: old game discussion".to_owned(),RECENT);
         push(&mut chat.turns,("Member: old topic".to_owned(),"Old reply".to_owned()),HISTORY);
-        let input: Value = serde_json::from_str(&context_input(&chat,"Member: hey!",Some("Momo: hello"))).unwrap();
+        let input: Value = serde_json::from_str(&context_input(&chat,"Member: hey!",Some("Momo: hello"),json!({"current_member":{"humour":"savage"}}))).unwrap();
         assert_eq!(input["current_addressed_message"],"Member: hey!");
         assert_eq!(input["quoted_reply"],"Momo: hello");
+        assert_eq!(input["long_term_memory"]["current_member"]["humour"],"savage");
         assert_eq!(input["ambient_group_context"][0],"Member: old game discussion");
         assert_eq!(input["previous_exchanges"][0]["assistant"],"Old reply");
-        let without_quote: Value = serde_json::from_str(&context_input(&chat,"Member: hi",None)).unwrap();
+        let without_quote: Value = serde_json::from_str(&context_input(&chat,"Member: hi",None,Value::Null)).unwrap();
         assert!(without_quote["quoted_reply"].is_null());
         assert_eq!(chat.turns.len(),1);
         assert_eq!(chat.recent.len(),1);
