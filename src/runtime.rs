@@ -468,7 +468,19 @@ async fn telegram_once(http: &reqwest::Client, token: &str, method: &str, data: 
 fn response(code: StatusCode) -> Response<Body> {
     Response::builder().status(code).body(Body::from(if code.is_success() {"ok"} else {"error"})).unwrap()
 }
+// Public, cheap liveness check for external cron jobs. No AI or Telegram calls.
+fn ping_response(method:&Method,path:&str)->Option<Response<Body>> {
+    if path!="/ping" {return None;}
+    let body=if method==Method::GET {Body::from("pong")}
+        else if method==Method::HEAD {Body::empty()}
+        else {return None;};
+    Some(Response::builder().status(StatusCode::OK)
+        .header("Content-Type","text/plain; charset=utf-8")
+        .header("Cache-Control","no-store")
+        .body(body).unwrap())
+}
 async fn route(mut req: Request<Body>, app: Arc<App>) -> Result<Response<Body>, Infallible> {
+    if let Some(ping)=ping_response(req.method(),req.uri().path()) {return Ok(ping);}
     if req.method()==Method::GET && req.uri().path()=="/health" { return Ok(response(StatusCode::OK)); }
     if req.method()!=Method::POST || req.uri().path()!="/webhook" { return Ok(response(StatusCode::NOT_FOUND)); }
     if req.headers().get("X-Telegram-Bot-Api-Secret-Token").and_then(|x|x.to_str().ok()) != Some(app.secret.as_str()) {
@@ -698,6 +710,17 @@ mod tests {
         }
         m["forward_origin"]=json!({"type":"user"});
         assert!(!reaction_only(&m,"ok",42));
+    }
+    #[tokio::test] async fn public_ping_is_lightweight() {
+        let res=ping_response(&Method::GET,"/ping").unwrap();
+        assert_eq!(res.status(),StatusCode::OK);
+        assert_eq!(res.headers()["Cache-Control"],"no-store");
+        assert_eq!(&hyper::body::to_bytes(res.into_body()).await.unwrap()[..],b"pong");
+        let head=ping_response(&Method::HEAD,"/ping").unwrap();
+        assert_eq!(head.status(),StatusCode::OK);
+        assert!(hyper::body::to_bytes(head.into_body()).await.unwrap().is_empty());
+        assert!(ping_response(&Method::POST,"/ping").is_none());
+        assert!(ping_response(&Method::GET,"/webhook").is_none());
     }
     #[test] fn commands_and_memory() {
         assert_eq!(command("/help@MOMO_BOT","momo_bot").as_deref(),Some("/help"));
