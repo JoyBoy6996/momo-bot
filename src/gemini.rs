@@ -78,9 +78,9 @@ pub(crate) async fn search(http:&reqwest::Client,key:&str,query:&str)->Result<Ve
     }
     Ok(rows)
 }
-pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavily:Option<&str>,input:&str)->Result<String>{
+pub async fn reply(http:&reqwest::Client,key:&str,model:&str,max_tokens:u32,tavily:Option<&str>,input:&str,system_prompt:&str)->Result<String>{
     let availability=if tavily.is_some() {"Use the search_web function for current or disputed claims. Search public topics only; omit private names, handles, secrets and group details. At most one search per response; if unavailable, explicitly state that verification failed."} else {"Live search is not configured. Do not pretend to have searched or verified current claims; explicitly state this limitation whenever current verification is needed."};
-    let system=format!("{}\n{}",crate::personality::SYSTEM_PROMPT,availability);
+    let system=format!("{}\n{}",system_prompt,availability);
     let tool=json!({"type":"function","name":"search_web","description":"Search the public web to verify a current or contested claim. Send only a concise public-topic query with no private chat data.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Public topic search keywords, no private identifiers"}},"required":["query"]}});
     let tools=if tavily.is_some(){vec![tool]}else{vec![]};
     let mut history=vec![json!({"type":"user_input","content":[{"type":"text","text":input}]})];

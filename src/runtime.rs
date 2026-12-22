@@ -181,9 +181,9 @@ impl App {
         chats.insert(id, chat.clone());
         Some(chat)
     }
-    async fn grok(&self, input: &str) -> Result<String> {
+    async fn grok(&self, input: &str, system_prompt: &str) -> Result<String> {
         let messages = vec![
-            json!({"role":"system","content":crate::personality::SYSTEM_PROMPT}),
+            json!({"role":"system","content":system_prompt}),
             json!({"role":"user","content":input}),
         ];
         let request = json!({"model":self.model,"input":messages,"max_output_tokens":self.max_tokens,"stream":false,"store":false,"tools":[{"type":"web_search"}],"tool_choice":"auto"});
@@ -248,29 +248,33 @@ impl App {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
         let input = context_input(&state,&line,quote.as_deref(),long_term);
+        let system_prompt=match &self.memory {
+            Some(memory)=>memory.system_prompt().await,
+            None=>crate::personality::SYSTEM_PROMPT.to_owned(),
+        };
         let answer_result = match self.provider.as_str() {
             "cloudflare"=>{
                 let account=self.cloudflare_account.as_deref().context("Cloudflare account not configured")?;
-                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await;
+                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input,&system_prompt).await;
                 match (result,&self.gemini_fallback){
                     (Err(err),Some((key,model,tokens))) if crate::cloudflare::can_fallback(&err)=>{
                         log::warn!("{}; using explicitly configured Gemini fallback",err);
-                        crate::gemini::reply(&self.http,key,model,*tokens,self.tavily_key.as_deref(),&input).await
+                        crate::gemini::reply(&self.http,key,model,*tokens,self.tavily_key.as_deref(),&input,&system_prompt).await
                     }
                     (result,_)=>result,
                 }
             }
             "gemini"=>{
-                let result=crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input).await;
+                let result=crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input,&system_prompt).await;
                 match (result,&self.cloudflare_fallback,self.cloudflare_account.as_deref()){
                     (Err(err),Some((key,model,tokens)),Some(account)) if crate::gemini::can_fallback(&err)=>{
                         log::warn!("{}; switching to Cloudflare fallback for this reply",err);
-                        crate::cloudflare::reply(&self.http,account,key,model,*tokens,self.tavily_key.as_deref(),&input).await
+                        crate::cloudflare::reply(&self.http,account,key,model,*tokens,self.tavily_key.as_deref(),&input,&system_prompt).await
                     }
                     (result,_,_)=>result,
                 }
             },
-            _=>self.grok(&input).await,
+            _=>self.grok(&input,&system_prompt).await,
         };
         let answer = match answer_result {
             Ok(answer) => answer,
@@ -376,7 +380,12 @@ async fn route(mut req: Request<Body>, app: Arc<App>) -> Result<Response<Body>, 
     // Process independently of the HTTP connection, so a disconnect does not strand pending IDs.
     let task = tokio::spawn(async move {
     let permit = app.slots.acquire().await.expect("semaphore open");
-    let result = app.handle(&update["message"]).await;
+    let result = if let Some(post)=update.get("channel_post") {
+        match &app.memory {
+            Some(memory)=>memory.channel_post(&app.http,&app.token,post,&app.username).await,
+            None=>Ok(()),
+        }
+    }else{app.handle(&update["message"]).await};
     drop(permit);
     let mut seen = app.seen.lock().await;
     seen.pending.remove(&id);
@@ -477,7 +486,7 @@ pub async fn run() -> Result<()> {
         let app=app.clone();
         move |_| { let app=app.clone(); async move { Ok::<_,Infallible>(service_fn(move |req|route(req,app.clone()))) } }
     }));
-    app.telegram("setWebhook",json!({"url":url,"secret_token":app.secret,"allowed_updates":["message"],"max_connections":8})).await?;
+    app.telegram("setWebhook",json!({"url":url,"secret_token":app.secret,"allowed_updates":["message","channel_post"],"max_connections":8})).await?;
     log::info!("Momo @{} ready on port {} with {} ({})",app.username,port,app.provider,app.model);
     if let Some((_,model,_))=&app.cloudflare_fallback {log::info!("Cloudflare fallback enabled ({})",model);}
     if app.gemini_fallback.is_some(){log::info!("Gemini fallback enabled");}

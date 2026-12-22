@@ -10,6 +10,9 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_GROUPS: usize = 128;
 const MAX_MEMBERS: usize = 128;
 const MAX_OLD: usize = 8;
+const MAX_PERSONALITY_NOTES: usize = 32;
+const MAX_PERSONALITY_NOTE: usize = 500;
+const MAX_PERSONALITY_TOTAL: usize = 6000;
 const FILE: &str = "momo_memory.json";
 const INTERESTS: &[&str] = &["gaming","technology","programming","coding","music","movies","anime","sports","cricket","football","photography","art","books","science","history","travel","cooking","fitness","cars","android","computers","chess"];
 const LANGUAGES: &[&str] = &["english","telugu","hindi","tamil","kannada","malayalam","urdu","bengali","marathi","mixed","hinglish","teluglish"];
@@ -44,6 +47,32 @@ struct Group {
     inside_jokes: Vec<String>,
     members: BTreeMap<i64, Member>,
 }
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Personality {
+    #[serde(default)]
+    base_prompt: String,
+    #[serde(default)]
+    additions: Vec<String>,
+}
+impl Personality {
+    fn valid(&self)->bool{
+        self.base_prompt.chars().count()<=16000 && self.additions.len()<=MAX_PERSONALITY_NOTES &&
+            self.additions.iter().all(|s|valid_personality_note(s)) &&
+            self.additions.iter().map(|s|s.chars().count()).sum::<usize>()<=MAX_PERSONALITY_TOTAL
+    }
+}
+fn valid_personality_note(s:&str)->bool{
+    !s.trim().is_empty() && s.chars().count()<=MAX_PERSONALITY_NOTE &&
+        !s.chars().any(|c|c.is_control() && c!='\n' && c!='\t')
+}
+fn add_argument<'a>(text:&'a str,username:&str)->Option<&'a str>{
+    let mut parts=text.trim().splitn(2,char::is_whitespace);
+    let cmd=parts.next()?;
+    let ours=cmd=="/add" || cmd.split_once('@').map_or(false,|(name,bot)|name=="/add"&&bot.eq_ignore_ascii_case(username));
+    if !ours{return None;}
+    Some(parts.next().unwrap_or("").trim())
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Archive {
@@ -52,14 +81,16 @@ struct Archive {
     saved_at: u64,
     groups: BTreeMap<i64, Group>,
     obsolete: Vec<i64>,
+    #[serde(default)]
+    personality: Personality,
 }
 impl Archive {
     fn empty(bot_id: i64) -> Self {
-        Self {version:1,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new()}
+        Self {version:1,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new(),personality:Personality{base_prompt:crate::personality::SYSTEM_PROMPT.to_owned(),additions:Vec::new()}}
     }
     fn validate(&self, bot_id:i64) -> Result<()> {
         if self.version!=1 || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
-            || self.groups.len()>MAX_GROUPS || self.obsolete.len()>MAX_OLD
+            || !self.personality.valid() || self.groups.len()>MAX_GROUPS || self.obsolete.len()>MAX_OLD
             || self.obsolete.iter().any(|id|*id<=0) { bail!("Invalid memory snapshot"); }
         for (id,g) in &self.groups {
             if *id>=0 || g.name.chars().count()>120 || !VIBES.contains(&g.personality.as_str()) || g.members.len()>MAX_MEMBERS || g.inside_jokes.len()>8 || g.inside_jokes.iter().any(|j|!valid_joke(j)) { bail!("Invalid group memory"); }
@@ -121,8 +152,8 @@ impl Memory {
             bail!("Memory channel requires bot admin with post, edit and delete permissions");
         }
         let pin=&chat["pinned_message"];
-        let (archive,pinned)=if pin.is_null() {
-            (Archive::empty(bot_id),None)
+        let (archive,pinned,refresh_prompt)=if pin.is_null() {
+            (Archive::empty(bot_id),None,true)
         } else {
             if pin["caption"].as_str()!=Some(caption(bot_id).as_str()) || pin["document"]["file_name"]!=FILE {
                 bail!("Unexpected pinned message in memory channel; keep only Momo's latest backup pinned");
@@ -130,14 +161,18 @@ impl Memory {
             let id=pin["message_id"].as_i64().filter(|v|*v>0).context("Invalid pinned backup ID")?;
             let file=pin["document"]["file_id"].as_str().context("Pinned memory document missing")?;
             let bytes=download(http,token,file).await?;
-            let archive:Archive=serde_json::from_slice(&bytes).map_err(|_|anyhow!("Invalid memory JSON; refusing to overwrite"))?;
+            let mut archive:Archive=serde_json::from_slice(&bytes).map_err(|_|anyhow!("Invalid memory JSON; refusing to overwrite"))?;
             archive.validate(bot_id)?;
             if archive.obsolete.iter().any(|old|*old>=id) {bail!("Invalid obsolete backup IDs");}
             log::info!("Persistent memory restored ({} groups)",archive.groups.len());
-            (archive,Some(id))
+            let refresh=archive.personality.base_prompt!=crate::personality::SYSTEM_PROMPT;
+            // The compiled base tracks updates to Momo. Only the owner additions
+            // are restored as mutable configuration; a stale base cannot replace it.
+            archive.personality.base_prompt=crate::personality::SYSTEM_PROMPT.to_owned();
+            (archive,Some(id),refresh)
         };
         let memory=Self{channel,state:Mutex::new(State{archive,pinned})};
-        if pinned.is_none() {memory.save(http,token).await?;}
+        if refresh_prompt {memory.save(http,token).await?;}
         Ok(memory)
     }
     pub async fn due(&self, http:&Client,token:&str)->Result<()>{
@@ -147,7 +182,10 @@ impl Memory {
     }
     pub async fn save(&self,http:&Client,token:&str)->Result<()>{
         let mut state=self.state.lock().await;
-        let mut next=state.archive.clone();
+        let next=state.archive.clone();
+        self.save_locked(http,token,&mut state,next).await
+    }
+    async fn save_locked(&self,http:&Client,token:&str,state:&mut State,mut next:Archive)->Result<()>{
         let old=state.pinned;
         // Retry obsolete backups first; keep the current one intact.
         let mut unresolved=Vec::new();
@@ -178,6 +216,40 @@ impl Memory {
             }else{log::warn!("Old memory backup could not be deleted; check private channel");}
         }
         log::info!("Persistent memory backup saved");
+        Ok(())
+    }
+    pub async fn system_prompt(&self)->String{
+        let s=self.state.lock().await;
+        crate::personality::compose(&s.archive.personality.additions)
+    }
+    // Only a new post in the configured private channel can change the global
+    // persona. Telegram channel posts may not identify an individual admin,
+    // so posting access to this channel is the authorization boundary.
+    pub async fn channel_post(&self,http:&Client,token:&str,post:&Value,username:&str)->Result<()>{
+        if post["chat"]["type"]!="channel" || post["chat"]["id"].as_i64()!=Some(self.channel) ||
+            !post["forward_origin"].is_null() || !post["via_bot"].is_null() || post["from"]["is_bot"]==true {return Ok(());}
+        let Some(text)=post["text"].as_str() else{return Ok(())};
+        let Some(note)=add_argument(text,username) else{return Ok(())};
+        let response=if !valid_personality_note(note){
+            "Usage: /add <personality instruction> (1–500 characters).".to_owned()
+        }else{
+            let mut state=self.state.lock().await;
+            if state.archive.personality.additions.iter().any(|s|s.as_str()==note){
+                "That personality instruction is already saved.".to_owned()
+            }else{
+                let mut next=state.archive.clone();
+                next.personality.additions.push(note.to_owned());
+                if !next.personality.valid(){
+                    "Personality storage is full (32 instructions or 6000 characters).".to_owned()
+                }else{
+                    // Commit the modified archive before acknowledging it. A failed
+                    // upload/pin leaves the old in-memory and pinned profile intact.
+                    self.save_locked(http,token,&mut state,next).await?;
+                    "Personality updated and saved to JSON. Active for new replies.".to_owned()
+                }
+            }
+        };
+        api(http,token,"sendMessage",json!({"chat_id":self.channel,"text":response,"disable_notification":true})).await?;
         Ok(())
     }
     pub async fn context(&self,chat:i64,user:i64)->Value{
@@ -298,6 +370,21 @@ mod tests {
         assert_eq!(a.groups[&-1001].members[&7].humour,"no roasts");
         observe_profile(&mut a,-1002,7,&msg,"hello");
         assert!(a.groups[&-1002].members[&7].interests.is_empty());
+    }
+    #[test]fn personality_command_and_legacy_json(){
+        assert_eq!(add_argument("/add be more direct", "momo"),Some("be more direct"));
+        assert_eq!(add_argument("/add@MOMO  be funny", "momo"),Some("be funny"));
+        assert_eq!(add_argument("/add", "momo"),Some(""));
+        assert_eq!(add_argument("/add@other anything", "momo"),None);
+        assert_eq!(add_argument("/address anything", "momo"),None);
+        let old=json!({"version":1,"bot_id":42,"saved_at":0,"groups":{},"obsolete":[]});
+        let mut archive:Archive=serde_json::from_value(old).unwrap();
+        assert!(archive.validate(42).is_ok());
+        archive.personality.additions.push("Keep the jokes short.".into());
+        let restored:Archive=serde_json::from_slice(&serde_json::to_vec(&archive).unwrap()).unwrap();
+        assert_eq!(restored.personality.additions,vec!["Keep the jokes short.".to_owned()]);
+        assert!(crate::personality::compose(&restored.personality.additions).contains("Keep the jokes short."));
+        assert!(!valid_personality_note(&"x".repeat(501)));
     }
     #[test]fn invalid_snapshot_rejected(){
         let mut a=Archive::empty(42);

@@ -108,11 +108,11 @@ fn query(call:&Value)->Option<String>{
     if q.is_empty()||q.chars().count()>400||q.contains('@')||q.contains("AIza")||q.contains("tvly-"){return None;}
     Some(q.to_owned())
 }
-pub async fn reply(http:&reqwest::Client,account:&str,key:&str,model:&str,max_tokens:u32,tavily:Option<&str>,input:&str)->Result<String>{
+pub async fn reply(http:&reqwest::Client,account:&str,key:&str,model:&str,max_tokens:u32,tavily:Option<&str>,input:&str,system_prompt:&str)->Result<String>{
     let availability=if tavily.is_some(){
         "Use search_web for current or contested factual claims; send public-topic queries only, no private names, handles, secrets or group details. At most one live search per reply, and disclose if verification failed. No search needed for banter."
     }else{"Live web search is not configured. Do not claim to have searched or verified current claims."};
-    let mut messages=vec![json!({"role":"system","content":format!("{}\n{}",crate::personality::SYSTEM_PROMPT,availability)}),
+    let mut messages=vec![json!({"role":"system","content":format!("{}\n{}",system_prompt,availability)}),
         json!({"role":"user","content":compact(input)})];
     let tool=json!({"type":"function","function":{"name":"search_web","description":"Search the public web for current or disputed factual claims. No private chat data.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Public topic keywords only"}},"required":["query"]}}});
     let tools=if tavily.is_some(){vec![tool]}else{vec![]};
