@@ -393,14 +393,67 @@ fn message_payload(chat_id:i64,msg_id:i64,thread:Option<i64>,text:&str)->Value{
     if let Some(id)=thread {payload["message_thread_id"]=json!(id);}
     payload
 }
+// Only retry read-only requests and the idempotent webhook registration.
+// Never automatically retry a send or memory write with uncertain delivery.
+const TELEGRAM_RETRY_ATTEMPTS: usize = 4;
+#[derive(Debug)]
+struct TelegramTransportFailure {
+    method: String,
+    reason: &'static str,
+}
+impl std::fmt::Display for TelegramTransportFailure {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        write!(f,"Telegram {} {}",self.method,self.reason)
+    }
+}
+impl std::error::Error for TelegramTransportFailure {}
+fn retryable_telegram_method(method:&str)->bool {
+    matches!(method,"getMe"|"getChat"|"getChatMember"|"getFile"|"setWebhook")
+}
+fn telegram_retry_delay(err:&anyhow::Error,attempt:usize)->Option<Duration> {
+    if attempt==0 || attempt>=TELEGRAM_RETRY_ATTEMPTS {return None;}
+    let backoff=1u64 << (attempt-1);
+    if err.downcast_ref::<TelegramTransportFailure>().is_some() {
+        return Some(Duration::from_secs(backoff));
+    }
+    let failure=err.downcast_ref::<TelegramFailure>()?;
+    match failure.status {
+        429=>{
+            let seconds=failure.retry_after.unwrap_or(backoff).max(backoff);
+            // Do not retry before the server's requested delay.
+            if seconds>60 {None} else {Some(Duration::from_secs(seconds))}
+        }
+        408|500..=599=>Some(Duration::from_secs(backoff)),
+        _=>None,
+    }
+}
 pub(crate) async fn telegram(http: &reqwest::Client, token: &str, method: &str, data: Value) -> Result<Value> {
+    if !retryable_telegram_method(method) {
+        return telegram_once(http,token,method,data).await;
+    }
+    for attempt in 1..=TELEGRAM_RETRY_ATTEMPTS {
+        match telegram_once(http,token,method,data.clone()).await {
+            Ok(result)=>return Ok(result),
+            Err(err)=>{
+                let Some(delay)=telegram_retry_delay(&err,attempt) else{return Err(err);};
+                log::warn!("{}; retrying in {}s (attempt {}/{})",err,delay.as_secs(),attempt+1,TELEGRAM_RETRY_ATTEMPTS);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
+}
+async fn telegram_once(http: &reqwest::Client, token: &str, method: &str, data: Value) -> Result<Value> {
     let res = http.post(format!("https://api.telegram.org/bot{}/{}",token,method)).json(&data)
-        .send().await.map_err(|_| anyhow!("Telegram {} transport error",method))?;
+        .send().await.map_err(|err| TelegramTransportFailure{
+            method:method.to_owned(),
+            reason:if err.is_timeout() {"transport timeout"} else if err.is_connect() {"connection failed"} else {"transport error"},
+        })?;
     let status=res.status();
     let body: Value = match res.json().await {
         Ok(body)=>body,
         Err(_) if !status.is_success()=>return Err(TelegramFailure{method:method.to_owned(),status:status.as_u16(),reason:"invalid error response",retry_after:None}.into()),
-        Err(_)=>bail!("Invalid Telegram response"),
+        Err(_)=>return Err(TelegramTransportFailure{method:method.to_owned(),reason:"invalid response"}.into()),
     };
     if !status.is_success() || body["ok"] != true {
         let code=body["error_code"].as_u64().and_then(|v|u16::try_from(v).ok()).filter(|v|*v>=400&&*v<=599).unwrap_or(status.as_u16());
@@ -597,6 +650,26 @@ mod tests {
         assert!(without_quote["quoted_reply"].is_null());
         assert_eq!(chat.turns.len(),1);
         assert_eq!(chat.recent.len(),1);
+    }
+    #[test] fn startup_telegram_retry_policy() {
+        for method in ["getMe","getChat","getChatMember","getFile","setWebhook"] {
+            assert!(retryable_telegram_method(method));
+        }
+        for method in ["sendMessage","sendDocument","pinChatMessage","deleteMessage","setMessageReaction"] {
+            assert!(!retryable_telegram_method(method));
+        }
+        let connection=anyhow::Error::new(TelegramTransportFailure{method:"getMe".into(),reason:"connection failed"});
+        for (attempt,secs) in [(1,1),(2,2),(3,4)] {
+            assert_eq!(telegram_retry_delay(&connection,attempt),Some(Duration::from_secs(secs)));
+        }
+        assert_eq!(telegram_retry_delay(&connection,4),None);
+        let http_error=|status,retry_after|anyhow::Error::new(TelegramFailure{method:"getMe".into(),status,reason:"test",retry_after});
+        for status in [400,401,403,404] {
+            assert_eq!(telegram_retry_delay(&http_error(status,None),1),None);
+        }
+        assert_eq!(telegram_retry_delay(&http_error(503,None),1),Some(Duration::from_secs(1)));
+        assert_eq!(telegram_retry_delay(&http_error(429,Some(7)),1),Some(Duration::from_secs(7)));
+        assert_eq!(telegram_retry_delay(&http_error(429,Some(61)),1),None);
     }
     #[test] fn telegram_delivery_errors() {
         assert_eq!(telegram_reason("Bad Request: message to be replied not found"),"reply target missing");
