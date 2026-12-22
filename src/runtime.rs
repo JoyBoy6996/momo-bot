@@ -14,6 +14,7 @@ const MAX_SEEN: usize = 4096;
 struct Chat {
     turns: VecDeque<(String, String)>,
     recent: VecDeque<String>,
+    topic: crate::topic::State,
 }
 #[derive(Default)]
 struct Seen {
@@ -40,6 +41,7 @@ struct App {
     cloudflare_account: Option<String>,
     gemini_fallback: Option<(String,String,u32)>,
     cloudflare_fallback: Option<(String,String,u32)>,
+    topic_activation: bool,
 }
 
 fn bounded(s: &str, limit: usize) -> String { s.chars().take(limit).collect() }
@@ -181,12 +183,13 @@ impl App {
         chats.insert(id, chat.clone());
         Some(chat)
     }
-    async fn grok(&self, input: &str, system_prompt: &str) -> Result<String> {
+    async fn grok(&self, input: &str, system_prompt: &str, allow_search:bool) -> Result<String> {
         let messages = vec![
             json!({"role":"system","content":system_prompt}),
             json!({"role":"user","content":input}),
         ];
-        let request = json!({"model":self.model,"input":messages,"max_output_tokens":self.max_tokens,"stream":false,"store":false,"tools":[{"type":"web_search"}],"tool_choice":"auto"});
+        let mut request = json!({"model":self.model,"input":messages,"max_output_tokens":if allow_search{self.max_tokens}else{self.max_tokens.min(768)},"stream":false,"store":false});
+        if allow_search {request["tools"]=json!([{"type":"web_search"}]);request["tool_choice"]=json!("auto");}
         let res = self.http.post("https://api.x.ai/v1/responses")
             .timeout(Duration::from_secs(90))
             .bearer_auth(&self.key)
@@ -218,24 +221,27 @@ impl App {
                 "/start" => self.send(chat_id,msg_id,thread,"Momo here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
-                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember basic chat profiles in the configured private backup channel."
+                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember basic chat profiles in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
                     }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
                     self.send(chat_id,msg_id,thread,help).await?;
                 },
                 "/reset" => {
-                    state.turns.clear(); state.recent.clear();
+                    state.turns.clear(); state.recent.clear(); state.topic.clear_context();
                     self.send(chat_id,msg_id,thread,"Recent chat cleared. Long-term profiles are unchanged.").await?;
                 }
                 _ => {}
             }
             return Ok(());
         }
+        let topic_context=if self.topic_activation && kind!="private" {
+            state.topic.consider(msg,text,thread,addressed,&self.username,crate::topic::now(),crate::topic::sample(chat_id,msg_id))
+        }else{None};
         if !addressed {
-            if kind != "private" { push(&mut state.recent,line,RECENT); }
-            return Ok(());
+            if kind!="private" {push(&mut state.recent,line.clone(),RECENT);}
+            if topic_context.is_none(){return Ok(());}
         }
         let mut long_term=Value::Null;
-        if kind!="private" && msg["sender_chat"].is_null() {
+        if addressed && kind!="private" && msg["sender_chat"].is_null() {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
                 if let Some(reply)=memory.handle(&self.http,&self.token,chat_id,user,msg,text,&self.username).await? {
                     self.send(chat_id,msg_id,thread,&reply).await?;
@@ -247,43 +253,65 @@ impl App {
         let quote = msg["reply_to_message"]["text"].as_str().map(|reply| {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
-        let input = context_input(&state,&line,quote.as_deref(),long_term);
-        let system_prompt=match &self.memory {
+        let input = if let Some(context)=topic_context {
+            // Ambient activation uses only recent same-topic messages; don't use
+            // full unrelated history, member profiles or quoted personal replies.
+            json!({"previous_exchanges":[],"ambient_group_context":context,"quoted_reply":null,
+                "current_addressed_message":bounded(text,400),"long_term_memory":null,"activation":"ambient_topic"}).to_string()
+        }else{context_input(&state,&line,quote.as_deref(),long_term)};
+        let mut system_prompt=match &self.memory {
             Some(memory)=>memory.system_prompt().await,
             None=>crate::personality::SYSTEM_PROMPT.to_owned(),
         };
+        if !addressed {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(crate::topic::PROMPT);
+        }
+        // Unsolicited comments never spend live-search credits.
+        let tavily=if addressed{self.tavily_key.as_deref()}else{None};
+        let max_tokens=if addressed{self.max_tokens}else{self.max_tokens.min(768)};
         let answer_result = match self.provider.as_str() {
             "cloudflare"=>{
                 let account=self.cloudflare_account.as_deref().context("Cloudflare account not configured")?;
-                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input,&system_prompt).await;
+                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,max_tokens,tavily,&input,&system_prompt).await;
                 match (result,&self.gemini_fallback){
                     (Err(err),Some((key,model,tokens))) if crate::cloudflare::can_fallback(&err)=>{
                         log::warn!("{}; using explicitly configured Gemini fallback",err);
-                        crate::gemini::reply(&self.http,key,model,*tokens,self.tavily_key.as_deref(),&input,&system_prompt).await
+                        crate::gemini::reply(&self.http,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,&input,&system_prompt).await
                     }
                     (result,_)=>result,
                 }
             }
             "gemini"=>{
-                let result=crate::gemini::reply(&self.http,&self.key,&self.model,self.max_tokens,self.tavily_key.as_deref(),&input,&system_prompt).await;
+                let result=crate::gemini::reply(&self.http,&self.key,&self.model,max_tokens,tavily,&input,&system_prompt).await;
                 match (result,&self.cloudflare_fallback,self.cloudflare_account.as_deref()){
                     (Err(err),Some((key,model,tokens)),Some(account)) if crate::gemini::can_fallback(&err)=>{
                         log::warn!("{}; switching to Cloudflare fallback for this reply",err);
-                        crate::cloudflare::reply(&self.http,account,key,model,*tokens,self.tavily_key.as_deref(),&input,&system_prompt).await
+                        crate::cloudflare::reply(&self.http,account,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,&input,&system_prompt).await
                     }
                     (result,_,_)=>result,
                 }
             },
-            _=>self.grok(&input,&system_prompt).await,
+            _=>self.grok(&input,&system_prompt,addressed).await,
         };
         let answer = match answer_result {
             Ok(answer) => answer,
             Err(err) => {
                 log::warn!("AI request failed: {}",err);
-                self.send(chat_id,msg_id,thread,"My AI server is busy. Try again in a bit.").await?;
+                if addressed {self.send(chat_id,msg_id,thread,"My AI server is busy. Try again in a bit.").await?;}
                 return Ok(());
             }
         };
+        if !addressed {
+            if crate::topic::usable(&answer) {
+                if let Err(err)=self.send(chat_id,msg_id,thread,answer.trim()).await {
+                    log::warn!("Ambient topic reply not delivered: {}",err);
+                }
+            }
+            // No webhook retry or fallback chatter for unsolicited messages;
+            // do not mistake ambient comments for addressed user/assistant turns.
+            return Ok(());
+        }
         self.send(chat_id,msg_id,thread,&answer).await?;
         let remembered = match quote {
             Some(quoted) => format!("{}\nQuoted reply: {}",line,quoted),
@@ -468,7 +496,8 @@ pub async fn run() -> Result<()> {
         }
         None=>None,
     };
-    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback,cloudflare_fallback});
+    let topic_activation=env::var("TOPIC_ACTIVATION_ENABLED").map_or(true,|v|v.eq_ignore_ascii_case("true"));
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback,cloudflare_fallback,topic_activation});
     if app.memory.is_some(){
         let app=app.clone();
         tokio::spawn(async move {

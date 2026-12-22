@@ -46,7 +46,7 @@ fn compact(input:&str)->String{
     let ambient=data["ambient_group_context"].as_array().map(|items|
         select(items,&q,3,6).into_iter().map(|i|clip(items[i].as_str().unwrap_or(""),350)).collect::<Vec<_>>()).unwrap_or_default();
     json!({"previous_exchanges":history,"ambient_group_context":ambient,
-        "current_addressed_message":data["current_addressed_message"],"quoted_reply":data["quoted_reply"],"long_term_memory":data["long_term_memory"]}).to_string()
+        "current_addressed_message":data["current_addressed_message"],"quoted_reply":data["quoted_reply"],"long_term_memory":data["long_term_memory"],"activation":data["activation"]}).to_string()
 }
 async fn request(http:&reqwest::Client,account:&str,key:&str,model:&str,max_tokens:u32,messages:&[Value],tools:&[Value],final_only:bool)->Result<Value>{
     let mut payload=json!({"model":model,"messages":messages,"max_completion_tokens":max_tokens,"stream":false});
