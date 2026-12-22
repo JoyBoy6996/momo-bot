@@ -127,6 +127,27 @@ fn targets(msg: &Value, text: &str, bot_id: i64, username: &str) -> bool {
         }
     }))
 }
+// Only complete acknowledgements are eligible. Questions, negations and
+// messages that merely begin with "ok" are still normal AI requests.
+fn acknowledgement(text:&str)->bool{
+    let trimmed=text.trim();
+    if trimmed.is_empty() || trimmed.chars().count()>50 || trimmed.contains('?') || trimmed.contains('？'){return false;}
+    if matches!(trimmed,"👍"|"👌"|"✅"|"🙏"|"👍🏻"|"👍🏼"|"👍🏽"|"👍🏾"|"👍🏿"){return true;}
+    let normalized=trimmed.to_lowercase();
+    let normalized=normalized.trim_end_matches(|c:char|c.is_whitespace()||matches!(c,'.'|'!'|','|'👍'|'👌'|'✅'|'🙏'|'🙂'|'😊'|'❤'|'\u{fe0f}'));
+    let normalized=normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(normalized.as_str(),
+        "ok"|"okay"|"okey"|"okk"|"okkk"|"k"|"kk"|"done"|"ok done"|"okay done"|"ok. done"|"okay. done"|
+        "thanks"|"thank you"|"thanks bro"|"thank you bro"|"thx"|"ty"|"ok thanks"|"okay thanks"|
+        "got it"|"gotcha"|"understood"|"noted"|"alright"|"all right"|"cool"|"nice"|
+        "ok bro"|"okay bro"|"done bro"|"ok sir"|"okay sir"|"done sir"|
+        "sare"|"sare bro"|"sare anna"|"sarē"|"సరే"|"సరే అన్నా"|"అర్థమైంది"|"ధన్యవాదాలు"|
+        "theek hai"|"thik hai"|"ठीक है"|"shukriya"|"धन्यवाद"|"समझ गया")
+}
+fn reaction_only(msg:&Value,text:&str,bot_id:i64)->bool{
+    msg["reply_to_message"]["from"]["id"].as_i64()==Some(bot_id) &&
+        msg["forward_origin"].is_null() && msg["via_bot"].is_null() && acknowledgement(text)
+}
 fn command(text: &str, username: &str) -> Option<String> {
     let first = text.split_whitespace().next()?;
     if !first.starts_with('/') { return None; }
@@ -231,6 +252,16 @@ impl App {
                 }
                 _ => {}
             }
+            return Ok(());
+        }
+        if reaction_only(msg,text,self.bot_id) {
+            // Set the reaction on the acknowledgement itself. A rejected or
+            // disabled reaction is intentionally silent, never a text fallback.
+            if let Err(err)=self.telegram("setMessageReaction",json!({
+                "chat_id":chat_id,"message_id":msg_id,
+                "reaction":[{"type":"emoji","emoji":"👍"}],"is_big":false
+            })).await {log::warn!("Acknowledgement reaction not delivered: {}",err);}
+            if kind!="private" {push(&mut state.recent,line,RECENT);}
             return Ok(());
         }
         let topic_context=if self.topic_activation && kind!="private" {
@@ -579,6 +610,21 @@ mod tests {
         assert_eq!(p["message_thread_id"],9);
         assert_eq!(p["reply_parameters"]["message_id"],42);
         assert!(message_payload(1,2,None,"   ")["text"].as_str().unwrap().trim().len()>0);
+    }
+    #[test] fn reaction_only_for_complete_direct_acknowledgements() {
+        let mut m=group();
+        assert!(!reaction_only(&m,"ok",42));
+        m["reply_to_message"]=json!({"from":{"id":99}});
+        assert!(!reaction_only(&m,"done",42));
+        m["reply_to_message"]["from"]["id"]=json!(42);
+        for text in ["OK.","Done!","Okay.","ok. done.","thanks bro","got it","👍","సరే","ठीक है","ok 👍"] {
+            assert!(reaction_only(&m,text,42),"expected acknowledgement: {}",text);
+        }
+        for text in ["ok?","done?","ok but why","not done","okay explain","thanks, how?","yes","/reset","ok now show me"] {
+            assert!(!reaction_only(&m,text,42),"not just acknowledgement: {}",text);
+        }
+        m["forward_origin"]=json!({"type":"user"});
+        assert!(!reaction_only(&m,"ok",42));
     }
     #[test] fn commands_and_memory() {
         assert_eq!(command("/help@MOMO_BOT","momo_bot").as_deref(),Some("/help"));
