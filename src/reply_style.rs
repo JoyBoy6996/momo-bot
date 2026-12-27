@@ -96,6 +96,15 @@ pub fn validate(input:&str,expected:Language,answer:&str,recent:&[&str],banter:b
     }
     Ok(())
 }
+// Verified role restrictions are enforced in addition to the ordinary guard.
+// This is conservative and heuristic; do not use stored scores as authority.
+pub fn validate_role(input:&str,answer:&str,role:crate::group_role::Role)->Result<(),&'static str>{
+    if !role.gentle_only()||language_request(input){return Ok(());}
+    let lower=answer.to_lowercase();
+    let strong=words(&lower).iter().any(|w|matches!(*w,"fuck"|"fucking"|"fucked"|"shit"|"bullshit"|"bitch"|"asshole"|"dumbass"|"jackass"|"bastard"|"cunt"|"stfu"|"motherfucker"|"madarchod"|"matherchodh"|"chutiya"|"behenchod"));
+    if crate::memory::strong_attack(answer)||(input.chars().count()<=200&&strong){return Err("protected group role: excessive roast");}
+    Ok(())
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -112,6 +121,15 @@ mod tests{
         assert!(detect("ఏంటి").allows("telugu"));
         assert!(validate("Translate this in Hindi",detect("Translate this in Hindi"),"नमस्ते",&[],false,false).is_ok());
         assert!(validate("hello",detect("hello"),"Hey! What's up?",&[],false,false).is_ok());
+    }
+    #[test] fn role_guard_keeps_admin_roasts_but_protects_owner(){
+        use crate::group_role::Role;
+        for role in [Role::Owner,Role::AnonymousAdmin,Role::Unknown]{
+            assert!(validate_role("fuck you","Fuck off, try harder.",role).is_err());
+            assert!(validate_role("fuck you","Nice try.",role).is_ok());
+        }
+        assert!(validate_role("fuck you","Fuck off, try harder.",Role::Admin).is_ok());
+        assert!(validate_role("fuck you","Fuck off, try harder.",Role::Member).is_ok());
     }
     #[test] fn escalation_and_repetition(){
         let en=detect("Hey bitch");
