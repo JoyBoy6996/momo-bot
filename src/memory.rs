@@ -7,7 +7,7 @@ use tokio::sync::Mutex;
 
 const PERIOD: u64 = 6 * 60 * 60;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const ARCHIVE_VERSION: u32 = 2;
+const ARCHIVE_VERSION: u32 = 3;
 const BASE_SCORE: u8 = 3;
 const SCORE_COOLDOWN: u64 = 60;
 const REPEAT_WINDOW: u64 = 300;
@@ -35,6 +35,31 @@ fn valid_joke(s:&str)->bool {
     !s.to_lowercase().contains("http") && !s.contains("..")
 }
 
+// Keep one bounded vocabulary internally; serialize it in language buckets.
+// Versions 1/2 contained no vocabulary or a flat list, respectively.
+fn serialize_vocabulary<S:serde::Serializer>(words:&Vec<String>,serializer:S)->std::result::Result<S::Ok,S::Error>{
+    let mut buckets:BTreeMap<&str,Vec<&str>>=BTreeMap::new();
+    for word in words {buckets.entry(crate::reply_style::vocabulary_language(word)).or_default().push(word);}
+    buckets.serialize(serializer)
+}
+fn deserialize_vocabulary<'de,D:serde::Deserializer<'de>>(deserializer:D)->std::result::Result<Vec<String>,D::Error>{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {Flat(Vec<String>),Buckets(BTreeMap<String,Vec<String>>)}
+    match Wire::deserialize(deserializer)?{
+        Wire::Flat(words)=>Ok(words),
+        Wire::Buckets(buckets)=>{
+            let mut words=Vec::new();
+            for (lang,items) in buckets{
+                if !matches!(lang.as_str(),"english"|"hindi"|"telugu")||items.iter().any(|w|crate::reply_style::vocabulary_language(w)!=lang.as_str()){
+                    return Err(serde::de::Error::custom("Invalid profanity language bucket"));
+                }
+                words.extend(items);
+            }
+            Ok(words)
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(from="MemberWire")]
 struct Member {
@@ -45,6 +70,7 @@ struct Member {
     last_provocation:u64,
     last_message_id:i64,
     no_roasts:bool,
+    #[serde(serialize_with="serialize_vocabulary")]
     learned_profanity:Vec<String>,
 }
 impl Default for Member {
@@ -61,6 +87,7 @@ struct MemberWire {
     last_provocation:u64,
     last_message_id:i64,
     no_roasts:bool,
+    #[serde(deserialize_with="deserialize_vocabulary")]
     learned_profanity:Vec<String>,
     #[serde(rename="username")] _username:String,
     #[serde(rename="language")] _language:String,
@@ -143,7 +170,7 @@ impl Archive {
         Self {version:ARCHIVE_VERSION,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new(),personality:Personality{base_prompt:crate::personality::SYSTEM_PROMPT.to_owned(),additions:Vec::new()}}
     }
     fn validate(&self, bot_id:i64) -> Result<()> {
-        if !matches!(self.version,1|ARCHIVE_VERSION) || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
+        if !matches!(self.version,1|2|ARCHIVE_VERSION) || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
             || !self.personality.valid() || self.groups.len()>MAX_GROUPS || self.obsolete.len()>MAX_OLD
             || self.obsolete.iter().any(|id|*id<=0) { bail!("Invalid memory snapshot"); }
         for (id,g) in &self.groups {
@@ -304,10 +331,10 @@ impl Memory {
         api(http,token,"sendMessage",json!({"chat_id":self.channel,"text":response,"disable_notification":true})).await?;
         Ok(())
     }
-    pub async fn context(&self,chat:i64,user:i64)->Value{
+    pub async fn context(&self,chat:i64,user:i64,language:crate::reply_style::Language,banter:bool)->Value{
         let s=self.state.lock().await;
         match s.archive.groups.get(&chat){
-            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user).map(|m|json!({"score":m.score,"no_roasts":m.no_roasts,"learned_profanity":m.learned_profanity}))}),
+            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user).map(|m|json!({"score":m.score,"no_roasts":m.no_roasts,"learned_profanity":m.learned_profanity.iter().filter(|word|banter&&!m.no_roasts&&language.allows(crate::reply_style::vocabulary_language(word))).collect::<Vec<_>>()}))}),
             None=>Value::Null
         }
     }
@@ -367,6 +394,7 @@ fn classify(text:&str)->Interaction {
     if matches!(normalized.as_str(),"don t roast me"|"dont roast me"|"do not roast me"|"no roasts"|"stop roasting me"|"stop insulting me"|"stop swearing at me"){return Interaction::OptOut;}
     if matches!(normalized.as_str(),"sorry"|"sorry bro"|"sorry man"|"my bad"|"i m sorry"|"i am sorry"|"apologies"|"maaf karna"|"క్షమించు"){return Interaction::Apology;}
     if matches!(normalized.as_str(),"thanks"|"thank you"|"thanks bro"|"thank you bro"|"good bot"|"nice bot"|"well done"|"good job"|"ధన్యవాదాలు"|"shukriya"|"धन्यवाद"){return Interaction::Friendly;}
+    if crate::reply_style::greeting_with_insult(text){return Interaction::Insult;}
     if (words.starts_with(&["fuck","you"]) && words.get(2)!=Some(&"are") && words.get(2)!=Some(&"re"))||words.starts_with(&["fuck","off"])||words.starts_with(&["screw","you"])||words.as_slice()==["stfu"] {return Interaction::Curse;}
     let target=if words.starts_with(&["you","are"])||words.starts_with(&["you","re"]) {&words[2..]}
         else if words.starts_with(&["you"]) {&words[1..]}else if words.len()<=2 {&words[..]}else {&[]};
@@ -377,6 +405,15 @@ fn classify(text:&str)->Interaction {
         return if vulgar {Interaction::Curse}else{Interaction::Insult};
     }
     Interaction::Neutral
+}
+pub fn is_banter(text:&str)->bool{
+    matches!(classify(text),Interaction::Insult|Interaction::Curse)||matches!(text.trim().to_lowercase().as_str(),"roast me"|"roast me hard")
+}
+pub fn strong_attack(text:&str)->bool{
+    let lower=text.to_lowercase();
+    let w=tokens(&lower);
+    w.starts_with(&["fuck","you"])||w.starts_with(&["fuck","off"])||w.starts_with(&["screw","you"])||
+        (matches!(classify(text),Interaction::Curse|Interaction::Insult)&&!crate::reply_style::greeting_with_insult(text))
 }
 fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,direct:bool,at:u64) {
     if chat>=0||user<=0{return;}
@@ -508,6 +545,19 @@ mod tests {
         assert_eq!(restored.personality.additions,vec!["Keep the jokes short.".to_owned()]);
         assert!(crate::personality::compose(&restored.personality.additions).contains("Keep the jokes short."));
         assert!(!valid_personality_note(&"x".repeat(501)));
+    }
+    #[test]fn profanity_language_buckets_migrate_and_roundtrip(){
+        let old=json!({"name":"One","score":5,"learned_profanity":["fuck","bakwas","vedhava"]});
+        let member:Member=serde_json::from_value(old).unwrap();
+        let json=serde_json::to_value(&member).unwrap();
+        assert_eq!(json["learned_profanity"]["english"],json!(["fuck"]));
+        assert_eq!(json["learned_profanity"]["hindi"],json!(["bakwas"]));
+        assert_eq!(json["learned_profanity"]["telugu"],json!(["vedhava"]));
+        let restored:Member=serde_json::from_value(json).unwrap();
+        assert_eq!(restored.score,5);
+        assert!(restored.valid(100));
+        assert_eq!(restored.learned_profanity.len(),3);
+        assert!(serde_json::from_value::<Member>(json!({"learned_profanity":{"english":["bakwas"]}})).is_err());
     }
     #[test]fn invalid_snapshot_rejected(){
         let mut a=Archive::empty(42);
