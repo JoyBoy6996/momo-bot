@@ -517,7 +517,7 @@ fn observe_profile_with_role(archive:&mut Archive,chat:i64,user:i64,msg:&Value,t
     if m.score!=previous_score{m.last_score_update=at;}
 }
 fn observe_patterns(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,at:u64,bot_id:i64) {
-    use crate::member_patterns::{eligible,signal,target_user};
+    use crate::member_patterns::{eligible,directed_signal,target_user};
     if chat>=0||user<=0||user==bot_id||!eligible(msg,text,at){return;}
     let Some(group)=archive.groups.get(&chat) else{return;};
     let Some(member)=group.members.get(&user) else{return;};
@@ -525,7 +525,7 @@ fn observe_patterns(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,
     let peer=target_user(msg,bot_id).filter(|id|*id!=user&&group.members.contains_key(id));
     let Some(m)=archive.groups.get_mut(&chat).and_then(|g|g.members.get_mut(&user)) else{return;};
     if m.summary.get_or_insert_with(Default::default).observe(msg,text,at) {
-        if let (Some(peer),Some(delta))=(peer,signal(text)){m.relationships.record(peer,delta,at);}
+        if let Some(peer)=peer {if let Some(delta)=directed_signal(msg,text,peer){m.relationships.record(peer,delta,at);}}
     }
 }
 fn refresh(m:&mut Member,msg:&Value) {
