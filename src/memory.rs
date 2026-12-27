@@ -6,7 +6,13 @@ use std::{collections::BTreeMap, time::{SystemTime, UNIX_EPOCH, Duration}};
 use tokio::sync::Mutex;
 
 const PERIOD: u64 = 6 * 60 * 60;
-const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const ARCHIVE_VERSION: u32 = 2;
+const BASE_SCORE: u8 = 3;
+const SCORE_COOLDOWN: u64 = 60;
+const REPEAT_WINDOW: u64 = 300;
+const DECAY_INTERVAL: u64 = 86400;
+const MAX_PROFANITY: usize = 30;
 const MAX_GROUPS: usize = 128;
 const MAX_MEMBERS: usize = 128;
 const MAX_OLD: usize = 8;
@@ -14,9 +20,9 @@ const MAX_PERSONALITY_NOTES: usize = 32;
 const MAX_PERSONALITY_NOTE: usize = 500;
 const MAX_PERSONALITY_TOTAL: usize = 6000;
 const FILE: &str = "momo_memory.json";
-const INTERESTS: &[&str] = &["gaming","technology","programming","coding","music","movies","anime","sports","cricket","football","photography","art","books","science","history","travel","cooking","fitness","cars","android","computers","chess"];
-const LANGUAGES: &[&str] = &["english","telugu","hindi","tamil","kannada","malayalam","urdu","bengali","marathi","mixed","hinglish","teluglish"];
-const HUMOUR: &[&str] = &["light","savage","sarcastic","chaotic","deadpan","no roasts"];
+// Learn only previously recognized general profanity, not arbitrary messages.
+const PROFANITY: &[&str]= &["fuck","fucking","shit","bullshit","damn","goddamn","crap","asshole","dumbass","jackass","bastard","piss","pissed","screw","wtf","stfu","bloody","bugger","hell","bakwas","bakwaas","bekaar","nikamma","vedhava","vedava","chetta","sodi","बकवास","बेकार","చెత్త","సోది","వెధవ"];
+const INSULTS: &[&str]= &["idiot","stupid","dumb","moron","useless","clown","asshole","dumbass","jackass","bastard","madarchod","maderchod","motherchod","motherchodh","matherchodh","matherchod","behenchod","bhenchod","chutiya","chutia","chutiye","vedhava","vedava","nikamma","వెధవ","बेवकूफ"];
 const VIBES: &[&str] = &["casual","chaotic","gaming","tech","research","mixed","serious"];
 
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() }
@@ -29,14 +35,62 @@ fn valid_joke(s:&str)->bool {
     !s.to_lowercase().contains("http") && !s.contains("..")
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(from="MemberWire")]
 struct Member {
-    nickname: String,
-    username: String,
-    language: String,
-    humour: String,
-    interests: Vec<String>,
+    name:String,
+    score:u8,
+    last_score_update:u64,
+    last_interaction:u64,
+    last_provocation:u64,
+    last_message_id:i64,
+    no_roasts:bool,
+    learned_profanity:Vec<String>,
+}
+impl Default for Member {
+    fn default()->Self {Self{name:String::new(),score:BASE_SCORE,last_score_update:0,last_interaction:0,last_provocation:0,last_message_id:0,no_roasts:false,learned_profanity:Vec::new()}}
+}
+// Read legacy fields but do not write them back.
+#[derive(Deserialize,Default)]
+#[serde(default,deny_unknown_fields)]
+struct MemberWire {
+    #[serde(alias="nickname")] name:String,
+    score:Option<u8>,
+    last_score_update:u64,
+    last_interaction:u64,
+    last_provocation:u64,
+    last_message_id:i64,
+    no_roasts:bool,
+    learned_profanity:Vec<String>,
+    #[serde(rename="username")] _username:String,
+    #[serde(rename="language")] _language:String,
+    humour:String,
+    #[serde(rename="interests")] _interests:Vec<String>,
+}
+impl From<MemberWire> for Member {
+    fn from(w:MemberWire)->Self {
+        Self{name:w.name,score:w.score.unwrap_or(BASE_SCORE),last_score_update:w.last_score_update,last_interaction:w.last_interaction,last_provocation:w.last_provocation,last_message_id:w.last_message_id,no_roasts:w.no_roasts||w.humour=="no roasts",learned_profanity:w.learned_profanity}
+    }
+}
+impl Member {
+    fn valid(&self,at:u64)->bool {
+        self.name.chars().count()<=80 && (1..=10).contains(&self.score) && self.last_message_id>=0 &&
+        self.last_score_update<=at && self.last_interaction<=at && self.last_provocation<=at &&
+        self.learned_profanity.len()<=MAX_PROFANITY && self.learned_profanity.iter().enumerate().all(|(i,w)|PROFANITY.contains(&w.as_str())&&!self.learned_profanity[..i].contains(w))
+    }
+    fn decay(&mut self,at:u64) {
+        if self.last_interaction>0&&self.score>BASE_SCORE {
+            let days=at.saturating_sub(self.last_interaction)/DECAY_INTERVAL;
+            self.score=self.score.saturating_sub(days.min(10) as u8).max(BASE_SCORE);
+        }
+    }
+    fn learn(&mut self,words:&[&str]) {
+        for word in words {
+            if !PROFANITY.contains(word)||self.learned_profanity.iter().any(|w|w.as_str()==*word){continue;}
+            if self.learned_profanity.len()==MAX_PROFANITY{self.learned_profanity.remove(0);}
+            self.learned_profanity.push((*word).to_owned());
+        }
+    }
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -86,19 +140,16 @@ struct Archive {
 }
 impl Archive {
     fn empty(bot_id: i64) -> Self {
-        Self {version:1,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new(),personality:Personality{base_prompt:crate::personality::SYSTEM_PROMPT.to_owned(),additions:Vec::new()}}
+        Self {version:ARCHIVE_VERSION,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new(),personality:Personality{base_prompt:crate::personality::SYSTEM_PROMPT.to_owned(),additions:Vec::new()}}
     }
     fn validate(&self, bot_id:i64) -> Result<()> {
-        if self.version!=1 || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
+        if !matches!(self.version,1|ARCHIVE_VERSION) || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
             || !self.personality.valid() || self.groups.len()>MAX_GROUPS || self.obsolete.len()>MAX_OLD
             || self.obsolete.iter().any(|id|*id<=0) { bail!("Invalid memory snapshot"); }
         for (id,g) in &self.groups {
             if *id>=0 || g.name.chars().count()>120 || !VIBES.contains(&g.personality.as_str()) || g.members.len()>MAX_MEMBERS || g.inside_jokes.len()>8 || g.inside_jokes.iter().any(|j|!valid_joke(j)) { bail!("Invalid group memory"); }
             for (user,m) in &g.members {
-                if *user<=0 || m.nickname.chars().count()>80 || m.username.chars().count()>80 ||
-                    (!m.language.is_empty() && !LANGUAGES.contains(&m.language.as_str())) ||
-                    (!m.humour.is_empty() && !HUMOUR.contains(&m.humour.as_str())) ||
-                    m.interests.len()>INTERESTS.len() || m.interests.iter().any(|x|!INTERESTS.contains(&x.as_str())) { bail!("Invalid member memory"); }
+                if *user<=0 || !m.valid(now().saturating_add(300)) { bail!("Invalid member memory"); }
             }
         }
         Ok(())
@@ -165,7 +216,8 @@ impl Memory {
             archive.validate(bot_id)?;
             if archive.obsolete.iter().any(|old|*old>=id) {bail!("Invalid obsolete backup IDs");}
             log::info!("Persistent memory restored ({} groups)",archive.groups.len());
-            let refresh=archive.personality.base_prompt!=crate::personality::SYSTEM_PROMPT;
+            let refresh=archive.version!=ARCHIVE_VERSION || archive.personality.base_prompt!=crate::personality::SYSTEM_PROMPT;
+            archive.version=ARCHIVE_VERSION;
             // The compiled base tracks updates to Momo. Only the owner additions
             // are restored as mutable configuration; a stale base cannot replace it.
             archive.personality.base_prompt=crate::personality::SYSTEM_PROMPT.to_owned();
@@ -200,7 +252,7 @@ impl Memory {
         next.obsolete=unresolved;
         next.saved_at=now();
         next.validate(next.bot_id)?;
-        let bytes=serde_json::to_vec_pretty(&next)?;
+        let bytes=serde_json::to_vec(&next)?;
         if bytes.len()>MAX_BYTES {bail!("Memory snapshot exceeds size limit");}
         let id=upload(http,token,self.channel,next.bot_id,bytes).await?;
         if let Err(err)=api(http,token,"pinChatMessage",json!({"chat_id":self.channel,"message_id":id,"disable_notification":true})).await {
@@ -255,17 +307,16 @@ impl Memory {
     pub async fn context(&self,chat:i64,user:i64)->Value{
         let s=self.state.lock().await;
         match s.archive.groups.get(&chat){
-            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user)}),
+            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user).map(|m|json!({"score":m.score,"no_roasts":m.no_roasts,"learned_profanity":m.learned_profanity}))}),
             None=>Value::Null
         }
     }
-    // Learn basic identity and explicitly expressed everyday preferences from
-    // messages Telegram delivers. No sensitive traits or raw transcripts.
-    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str) {
+    // Identity is observed passively; only direct interactions affect scores.
+    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,direct:bool) {
         let mention=format!("@{}",bot_username);
-        let cleaned=text.split_whitespace().filter(|word|!word.eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
+        let cleaned=text.split_whitespace().filter(|word|!word.trim_matches(|c:char|matches!(c,','|'.'|'!'|'?'|':'|';'|'('|')')).eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
         let mut s=self.state.lock().await;
-        observe_profile(&mut s.archive,chat,user,msg,&cleaned);
+        observe_profile(&mut s.archive,chat,user,msg,&cleaned,direct,now());
     }
     // Optional group customization only; no enable or member enrollment step.
     pub async fn handle(&self,http:&Client,token:&str,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str)->Result<Option<String>>{
@@ -302,74 +353,146 @@ impl Memory {
     }
 
 }
-fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str) {
-    if chat>=0 || user<=0 {return;}
-    if !archive.groups.contains_key(&chat) && archive.groups.len()>=MAX_GROUPS {return;}
-    let g=archive.groups.entry(chat).or_insert_with(||Group{
-        name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),
-        personality:"mixed".into(),inside_jokes:Vec::new(),members:BTreeMap::new()
-    });
+#[derive(Debug,PartialEq,Eq,Clone,Copy)]
+enum Interaction {Neutral,Friendly,Apology,Insult,Curse,OptOut}
+fn tokens(s:&str)->Vec<&str>{
+    s.split(|c:char|c.is_whitespace()||c.is_ascii_punctuation()||matches!(c,'…'|'“'|'”'|'‘'|'’'|'।'|'॥')).filter(|w|!w.is_empty()).collect()
+}
+fn classify(text:&str)->Interaction {
+    let text=text.trim();
+    if text.is_empty()||text.chars().count()>200||text.contains('@')||text.contains('"')||text.contains('“')||text.contains('”')||text.starts_with('/')||text.contains('\n')||text.contains('?')||text.contains('？'){return Interaction::Neutral;}
+    let lower=text.to_lowercase();
+    let words=tokens(&lower);
+    let normalized=words.join(" ");
+    if matches!(normalized.as_str(),"don t roast me"|"dont roast me"|"do not roast me"|"no roasts"|"stop roasting me"|"stop insulting me"|"stop swearing at me"){return Interaction::OptOut;}
+    if matches!(normalized.as_str(),"sorry"|"sorry bro"|"sorry man"|"my bad"|"i m sorry"|"i am sorry"|"apologies"|"maaf karna"|"క్షమించు"){return Interaction::Apology;}
+    if matches!(normalized.as_str(),"thanks"|"thank you"|"thanks bro"|"thank you bro"|"good bot"|"nice bot"|"well done"|"good job"|"ధన్యవాదాలు"|"shukriya"|"धन्यवाद"){return Interaction::Friendly;}
+    if (words.starts_with(&["fuck","you"]) && words.get(2)!=Some(&"are") && words.get(2)!=Some(&"re"))||words.starts_with(&["fuck","off"])||words.starts_with(&["screw","you"])||words.as_slice()==["stfu"] {return Interaction::Curse;}
+    let target=if words.starts_with(&["you","are"])||words.starts_with(&["you","re"]) {&words[2..]}
+        else if words.starts_with(&["you"]) {&words[1..]}else if words.len()<=2 {&words[..]}else {&[]};
+    let target=if target.first()==Some(&"a")||target.first()==Some(&"an"){&target[1..]}else{target};
+    let target=if target.len()>1&&matches!(target[0],"fucking"|"damn"|"bloody"){&target[1..]}else{target};
+    if target.len()==1&&INSULTS.contains(&target[0]) {
+        let vulgar=words.iter().any(|w|PROFANITY.contains(w)||matches!(*w,"madarchod"|"maderchod"|"motherchod"|"motherchodh"|"matherchod"|"matherchodh"|"behenchod"|"bhenchod"|"chutiya"|"chutia"|"chutiye"));
+        return if vulgar {Interaction::Curse}else{Interaction::Insult};
+    }
+    Interaction::Neutral
+}
+fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,direct:bool,at:u64) {
+    if chat>=0||user<=0{return;}
+    if !archive.groups.contains_key(&chat)&&archive.groups.len()>=MAX_GROUPS{return;}
+    let g=archive.groups.entry(chat).or_insert_with(||Group{name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),personality:"mixed".into(),inside_jokes:Vec::new(),members:BTreeMap::new()});
     g.name=clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120);
-    if !g.members.contains_key(&user) && g.members.len()>=MAX_MEMBERS {return;}
+    if !g.members.contains_key(&user)&&g.members.len()>=MAX_MEMBERS{return;}
     let m=g.members.entry(user).or_default();
     refresh(m,msg);
-    let lower=text.trim().to_lowercase();
-    let preference=lower.strip_prefix("remember ").unwrap_or(&lower);
-    if let Some(v)=preference.strip_prefix("my language is ").or_else(||preference.strip_prefix("i prefer speaking ")) {
-        let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
-        if LANGUAGES.contains(&v){m.language=v.to_owned();}
-    }
-    if let Some(v)=preference.strip_prefix("my humour is ").or_else(||preference.strip_prefix("my humor is ")).or_else(||preference.strip_prefix("i prefer humour ")) {
-        let v=v.trim_matches(|c:char|c=='.'||c=='!'||c.is_whitespace());
-        if HUMOUR.contains(&v){m.humour=v.to_owned();}
-    }
-    if matches!(preference,"don't roast me"|"dont roast me"|"do not roast me"|"no roasts") {m.humour="no roasts".into();}
-    if let Some(v)=preference.strip_prefix("my interests are ").or_else(||preference.strip_prefix("i like ")).or_else(||preference.strip_prefix("i love ")) {
-        // Accept only a short list of neutral interest names, not a sentence
-        // that could be quoting, joking about, or discussing another person.
-        let words=v.split(|c:char|!c.is_ascii_alphabetic()).filter(|v|!v.is_empty()).collect::<Vec<_>>();
-        if !words.is_empty() && words.len()<=12 && words.iter().all(|w|*w=="and" || INTERESTS.contains(w)) {
-            for item in words {
-                if INTERESTS.contains(&item) && !m.interests.iter().any(|i|i.as_str()==item){m.interests.push(item.to_owned());}
-            }
+    if !direct||!msg["forward_origin"].is_null()||!msg["via_bot"].is_null(){return;}
+    let Some(id)=msg["message_id"].as_i64().filter(|id|*id>m.last_message_id) else{return;};
+    let Some(sent)=msg["date"].as_u64() else{return;};
+    if sent>at.saturating_add(10)||at.saturating_sub(sent)>600{return;}
+    m.last_message_id=id;
+    let previous_score=m.score;
+    let ready=m.last_score_update==0||at.saturating_sub(m.last_score_update)>=SCORE_COOLDOWN;
+    m.decay(at);
+    m.last_interaction=at;
+    let interaction=classify(text);
+    if interaction==Interaction::OptOut {
+        m.no_roasts=true;
+    }else if ready {
+        let delta=match interaction {
+            Interaction::Friendly=>-1,Interaction::Apology=>-2,
+            Interaction::Insult|Interaction::Curse=>{
+                let repeat=m.last_provocation>0&&at.saturating_sub(m.last_provocation)<=REPEAT_WINDOW;
+                m.last_provocation=at;
+                if repeat{3}else if interaction==Interaction::Curse{2}else{1}
+            },_=>0
+        };
+        if matches!(interaction,Interaction::Insult|Interaction::Curse){
+            let lower=text.to_lowercase();
+            m.learn(&tokens(&lower));
+        }
+        if delta!=0 {
+            m.score=(i16::from(m.score)+delta).clamp(1,10) as u8;
+            m.last_score_update=at;
         }
     }
+    if m.score!=previous_score{m.last_score_update=at;}
 }
 fn refresh(m:&mut Member,msg:&Value) {
     let first=msg["from"]["first_name"].as_str().unwrap_or("member");
     let last=msg["from"]["last_name"].as_str().unwrap_or("");
-    m.nickname=clip(format!("{} {}",first,last).trim(),80);
-    m.username=clip(msg["from"]["username"].as_str().unwrap_or(""),80);
+    m.name=clip(&format!("{} {}",first,last).trim().chars().filter(|c|!c.is_control()).collect::<String>(),80);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn event(id:i64,at:u64)->Value{json!({"message_id":id,"date":at,"chat":{"title":"Test"},"from":{"first_name":"One"}})}
     #[test]fn stable_identity_and_group_isolation(){
         let mut a=Archive::empty(42);
         let g=a.groups.entry(-1001).or_insert_with(||Group{personality:"mixed".into(),..Group::default()});
         let member=g.members.entry(7).or_default();
-        refresh(member,&json!({"from":{"first_name":"Old","username":"old"}}));
-        member.humour="savage".into();
-        refresh(member,&json!({"from":{"first_name":"New","username":"new"}}));
-        assert_eq!(g.members[&7].nickname,"New");
-        assert_eq!(g.members[&7].humour,"savage");
+        refresh(member,&json!({"from":{"first_name":"Old"}}));
+        member.score=7;
+        refresh(member,&json!({"from":{"first_name":"New"}}));
+        assert_eq!(g.members[&7].name,"New");
+        assert_eq!(g.members[&7].score,7);
         assert!(a.groups.get(&-1002).is_none());
         let restored:Archive=serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
         assert!(restored.validate(42).is_ok());
         assert!(restored.validate(43).is_err());
     }
     #[test]fn joke_validation(){assert!(valid_joke("The floor is lava!"));assert!(!valid_joke("@member 123"));assert!(!valid_joke("https://example.org"));}
-    #[test]fn automatic_profile_without_enrollment(){
+    #[test]fn score_and_learning_are_bounded(){
         let mut a=Archive::empty(42);
-        let msg=json!({"chat":{"title":"Test"},"from":{"first_name":"One"}});
-        observe_profile(&mut a,-1001,7,&msg,"I like gaming and technology");
-        assert_eq!(a.groups[&-1001].members[&7].interests,vec!["gaming".to_owned(),"technology".to_owned()]);
-        observe_profile(&mut a,-1001,7,&json!({"chat":{"title":"Test"},"from":{"first_name":"Two"}}),"don't roast me");
-        assert_eq!(a.groups[&-1001].members[&7].nickname,"Two");
-        assert_eq!(a.groups[&-1001].members[&7].humour,"no roasts");
-        observe_profile(&mut a,-1002,7,&msg,"hello");
-        assert!(a.groups[&-1002].members[&7].interests.is_empty());
+        let at=10000;
+        observe_profile(&mut a,-1001,7,&event(1,at),"fuck you matherchodh",true,at);
+        assert_eq!(a.groups[&-1001].members[&7].score,5);
+        assert_eq!(a.groups[&-1001].members[&7].learned_profanity,vec!["fuck".to_owned()]);
+        observe_profile(&mut a,-1001,7,&event(2,at+1),"fuck you",true,at+1);
+        assert_eq!(a.groups[&-1001].members[&7].score,5);
+        observe_profile(&mut a,-1001,7,&event(3,at+61),"fuck you",true,at+61);
+        assert_eq!(a.groups[&-1001].members[&7].score,8);
+        observe_profile(&mut a,-1001,7,&event(4,at+122),"fuck off",true,at+122);
+        assert_eq!(a.groups[&-1001].members[&7].score,10);
+        observe_profile(&mut a,-1001,7,&event(4,at+183),"sorry",true,at+183);
+        assert_eq!(a.groups[&-1001].members[&7].score,10);
+        observe_profile(&mut a,-1001,7,&event(5,at+183),"sorry",true,at+183);
+        assert_eq!(a.groups[&-1001].members[&7].score,8);
+        observe_profile(&mut a,-1001,7,&event(6,at+184),"don't roast me",true,at+184);
+        assert!(a.groups[&-1001].members[&7].no_roasts);
+        let later=at+184+10*DECAY_INTERVAL;
+        observe_profile(&mut a,-1001,7,&event(7,later),"hello",true,later);
+        assert_eq!(a.groups[&-1001].members[&7].score,3);
+        observe_profile(&mut a,-1002,7,&event(1,at),"fuck you",false,at);
+        assert_eq!(a.groups[&-1002].members[&7].score,3);
+        let m=a.groups.get_mut(&-1001).unwrap().members.get_mut(&7).unwrap();
+        m.learn(PROFANITY);
+        assert_eq!(m.learned_profanity.len(),MAX_PROFANITY);
+        assert!(m.valid(later));
+    }
+    #[test]fn ambiguous_or_serious_messages_are_neutral(){
+        for text in ["the game is fucking bad","you are fucking awesome","What does fuck you mean?","I hate BJP","I support Congress","he said fuck you","sex education","fuck is a word"]{
+            assert_eq!(classify(text),Interaction::Neutral,"{}",text);
+        }
+        assert_eq!(classify("fuck you matherchodh"),Interaction::Curse);
+        assert_eq!(classify("you are stupid"),Interaction::Insult);
+        assert_eq!(classify("thank you"),Interaction::Friendly);
+        let mut a=Archive::empty(42);
+        let mut msg=event(1,1000);msg["forward_origin"]=json!({"type":"user"});
+        observe_profile(&mut a,-1,1,&msg,"fuck you",true,1000);
+        assert_eq!(a.groups[&-1].members[&1].score,3);
+    }
+    #[test]fn migrates_old_profiles_without_losing_ids_or_opt_out(){
+        let old=json!({"version":1,"bot_id":42,"saved_at":0,"groups":{"-1001":{"name":"Test","personality":"mixed","members":{"7":{"nickname":"Old","username":"old","humour":"no roasts","language":"english","interests":["gaming"]}}}},"obsolete":[],"personality":{"additions":["keep it short"]}});
+        let a:Archive=serde_json::from_value(old).unwrap();
+        assert!(a.validate(42).is_ok());
+        let m=&a.groups[&-1001].members[&7];
+        assert_eq!(m.name,"Old");assert_eq!(m.score,3);assert!(m.no_roasts);
+        let snapshot=serde_json::to_value(&a).unwrap();
+        let member=&snapshot["groups"]["-1001"]["members"]["7"];
+        assert!(member.get("interests").is_none());assert!(member.get("humour").is_none());
+        assert_eq!(a.personality.additions,vec!["keep it short".to_owned()]);
     }
     #[test]fn personality_command_and_legacy_json(){
         assert_eq!(add_argument("/add be more direct", "momo"),Some("be more direct"));
@@ -388,7 +511,7 @@ mod tests {
     }
     #[test]fn invalid_snapshot_rejected(){
         let mut a=Archive::empty(42);
-        a.version=2;
+        a.version=999;
         assert!(a.validate(42).is_err());
         assert!(serde_json::from_str::<Archive>("{").is_err());
     }
