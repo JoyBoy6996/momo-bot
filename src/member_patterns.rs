@@ -63,6 +63,8 @@ pub fn target_user(msg: &Value, bot_id: i64) -> Option<i64> {
 #[serde(default, deny_unknown_fields)]
 pub struct Summary {
     pub common_topics: Vec<String>,
+    conversation_style: String,
+    recent_activity: String,
     topic_counts: [u16; 10],
     recent: u16,
     questions: u16,
@@ -109,25 +111,49 @@ impl Summary {
         let mut topics:Vec<_>=self.topic_counts.iter().enumerate().filter(|(_,c)|**c>=3).collect();
         topics.sort_by_key(|(i,c)|(std::cmp::Reverse(**c),*i));
         self.common_topics=topics.into_iter().take(3).map(|(i,_)|TOPICS[i].to_owned()).collect();
+        self.conversation_style=if self.playful>=3 && self.playful>self.questions {"often jokes"}else if self.questions>=3 {"often asks questions"}else{"mixed"}.to_owned();
+        self.recent_activity=if self.recent>=50{"high"}else if self.recent>=10{"medium"}else{"low"}.to_owned();
     }
     pub fn prune(&mut self,at:u64){self.refresh(at);}
     pub fn valid(&self, at: u64) -> bool {
         self.last_observed_at<=at && self.last_decay<=at && self.last_message_id>=0 && self.recent<=1000 && self.questions<=self.recent && self.playful<=self.recent
-            && self.topic_counts.iter().all(|c|*c<=self.recent) && {let mut copy=self.clone();copy.update_topics();copy.common_topics==self.common_topics}
+            && self.topic_counts.iter().all(|c|*c<=self.recent) && {let mut copy=self.clone();copy.update_topics();copy.common_topics==self.common_topics && copy.conversation_style==self.conversation_style && copy.recent_activity==self.recent_activity}
     }
     pub fn view(&self, at: u64) -> Value {
         let mut s=self.clone();s.refresh(at);
-        let mut topics:Vec<_>=s.topic_counts.iter().enumerate().filter(|(_,c)|**c>=3).collect();
-        topics.sort_by_key(|(i,c)|(std::cmp::Reverse(**c),*i));
-        let topics:Vec<_>=topics.into_iter().take(3).map(|(i,_)|TOPICS[i]).collect();
-        let style=if s.playful>=3 && s.playful>s.questions {"often jokes"}else if s.questions>=3 {"often asks questions"}else{"mixed"};
-        let activity=if s.recent>=50{"high"}else if s.recent>=10{"medium"}else{"low"};
-        json!({"common_topics":topics,"conversation_style":style,"recent_activity":activity,"messages_analyzed":s.messages_analyzed})
+        json!({"common_topics":s.common_topics,"conversation_style":s.conversation_style,"recent_activity":s.recent_activity,"messages_analyzed":s.messages_analyzed})
     }
 }
 
 // A single clearly directed exchange is not a relationship. Use only a small
 // fixed lexicon, repeated signals, and no inferred motives/feelings.
+// Strip only verified text-mention spans (Telegram uses UTF-16 offsets).
+// Keep ordinary @handles in the classifier, so they cannot misattribute a signal.
+pub fn directed_signal(msg:&Value,text:&str,peer:i64)->Option<i16> {
+    let mut spans=Vec::new();
+    if let Some(entities)=msg["entities"].as_array(){
+        for e in entities {
+            if e["type"]=="text_mention" && e["user"]["id"].as_i64()==Some(peer) {
+                let start=usize::try_from(e["offset"].as_u64()?).ok()?;
+                let len=usize::try_from(e["length"].as_u64()?).ok()?;
+                if len==0{return None;}
+                spans.push((start,start.checked_add(len)?));
+            }
+        }
+    }
+    if spans.is_empty(){return signal(text);}
+    let mut raw:Vec<u16>=msg["text"].as_str()?.encode_utf16().collect();
+    if raw.len()>1500{return None;}
+    spans.sort_unstable();
+    let mut previous=0;
+    for &(start,end) in &spans {
+        if start<previous||end>raw.len()||String::from_utf16(&raw[start..end]).is_err(){return None;}
+        previous=end;
+    }
+    for (start,end) in spans.into_iter().rev(){raw.splice(start..end,[32u16]);}
+    signal(&String::from_utf16(&raw).ok()?)
+}
+
 pub fn signal(text: &str) -> Option<i16> {
     let words=tokens(text);
     if words.iter().any(|w|matches!(w.as_str(),"lol"|"lmao"|"haha"|"joke"|"jk"|"jkng")) || text.contains('😂') || text.contains('🤣') || text.contains('?') || text.contains('"') || text.contains('“') {return None;}
@@ -213,6 +239,9 @@ mod tests {
         assert_eq!(target_user(&m,42),None);
         m["reply_to_message"]=Value::Null;
         assert_eq!(target_user(&m,42),Some(9));
+        m["text"]=json!("😀 thanks Alex");
+        m["entities"]=json!([{"type":"text_mention","offset":10,"length":4,"user":{"id":9,"is_bot":false}}]);
+        assert_eq!(directed_signal(&m,"😀 thanks Alex",9),Some(20));
         m["forward_origin"]=json!({});
         assert_eq!(target_user(&m,42),None);
     }
