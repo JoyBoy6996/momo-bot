@@ -270,7 +270,7 @@ impl App {
         if let Some(cmd) = command(text,&self.username) {
             if !addressed { return Ok(()); }
             match cmd.as_str() {
-                "/start" => self.send(chat_id,msg_id,thread,"Momo here. Mention me or reply whenever you want to chat.").await?,
+                "/start" => self.send(chat_id,msg_id,thread,"Sweety here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
                         "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember interaction scores and limited slang in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
@@ -642,7 +642,7 @@ pub async fn run() -> Result<()> {
         move |_| { let app=app.clone(); async move { Ok::<_,Infallible>(service_fn(move |req|route(req,app.clone()))) } }
     }));
     app.telegram("setWebhook",json!({"url":url,"secret_token":app.secret,"allowed_updates":["message","channel_post"],"max_connections":8})).await?;
-    log::info!("Momo @{} ready on port {} with {} ({})",app.username,port,app.provider,app.model);
+    log::info!("Sweety @{} ready on port {} with {} ({})",app.username,port,app.provider,app.model);
     if let Some((_,model,_))=&app.cloudflare_fallback {log::info!("Cloudflare fallback enabled ({})",model);}
     if app.gemini_fallback.is_some(){log::info!("Gemini fallback enabled");}
     server.with_graceful_shutdown(async { let _=tokio::signal::ctrl_c().await; }).await?;
