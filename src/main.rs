@@ -3,6 +3,7 @@ mod gemini;
 mod cloudflare;
 mod personality;
 mod memory;
+mod member_patterns;
 mod topic;
 mod reply_style;
 mod group_role;

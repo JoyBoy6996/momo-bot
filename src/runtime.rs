@@ -302,7 +302,7 @@ impl App {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
                 // A reply to another member that happens to mention the bot is ambiguous.
                 let direct=addressed && (msg["reply_to_message"].is_null() || msg["reply_to_message"]["from"]["id"].as_i64()==Some(self.bot_id));
-                memory.observe(chat_id,user,msg,text,&self.username,direct,role).await;
+                memory.observe(chat_id,user,msg,text,&self.username,direct,role,self.bot_id).await;
             }
         }
         if let Some(cmd) = command(text,&self.username) {
@@ -348,7 +348,7 @@ impl App {
                     let user=msg["from"]["id"].as_i64().unwrap_or(0);
                     let language=crate::reply_style::detect(&attack);
                     let opted_out=if let Some(memory)=&self.memory{
-                        memory.context(chat_id,user,language,false).await["current_member"]["no_roasts"]==true
+                        memory.context(chat_id,user,language,false,None).await["current_member"]["no_roasts"]==true
                     }else{false};
                     if !opted_out&&state.defense.reserve(owner.id,user,thread,msg_id,now){
                         let input=json!({"activation":"owner_defense","current_addressed_message":bounded(&attack,160),"long_term_memory":null,"quoted_reply":null,"previous_exchanges":[],"ambient_group_context":[]}).to_string();
@@ -392,7 +392,7 @@ impl App {
                         return Ok(());
                     }
                     // Never assign anonymous posts to Telegram's shared fake account.
-                    if !anonymous{long_term=memory.context(chat_id,user,language,banter).await;}
+                    if !anonymous{long_term=memory.context(chat_id,user,language,banter,crate::member_patterns::target_user(msg,self.bot_id)).await;}
                 }
             }
         }

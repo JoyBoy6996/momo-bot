@@ -7,7 +7,8 @@ use tokio::sync::Mutex;
 
 const PERIOD: u64 = 6 * 60 * 60;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const ARCHIVE_VERSION: u32 = 3;
+const ARCHIVE_VERSION: u32 = 4;
+const MAX_PATTERN_MEMBERS: usize = 2048;
 const BASE_SCORE: u8 = 3;
 const SCORE_COOLDOWN: u64 = 60;
 const REPEAT_WINDOW: u64 = 300;
@@ -72,9 +73,13 @@ struct Member {
     no_roasts:bool,
     #[serde(serialize_with="serialize_vocabulary")]
     learned_profanity:Vec<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    summary:Option<crate::member_patterns::Summary>,
+    #[serde(skip_serializing_if="crate::member_patterns::Relationships::is_empty")]
+    relationships:crate::member_patterns::Relationships,
 }
 impl Default for Member {
-    fn default()->Self {Self{name:String::new(),score:BASE_SCORE,last_score_update:0,last_interaction:0,last_provocation:0,last_message_id:0,no_roasts:false,learned_profanity:Vec::new()}}
+    fn default()->Self {Self{name:String::new(),score:BASE_SCORE,last_score_update:0,last_interaction:0,last_provocation:0,last_message_id:0,no_roasts:false,learned_profanity:Vec::new(),summary:None,relationships:Default::default()}}
 }
 // Read legacy fields but do not write them back.
 #[derive(Deserialize,Default)]
@@ -89,6 +94,8 @@ struct MemberWire {
     no_roasts:bool,
     #[serde(deserialize_with="deserialize_vocabulary")]
     learned_profanity:Vec<String>,
+    summary:Option<crate::member_patterns::Summary>,
+    relationships:crate::member_patterns::Relationships,
     #[serde(rename="username")] _username:String,
     #[serde(rename="language")] _language:String,
     humour:String,
@@ -96,7 +103,7 @@ struct MemberWire {
 }
 impl From<MemberWire> for Member {
     fn from(w:MemberWire)->Self {
-        Self{name:w.name,score:w.score.unwrap_or(BASE_SCORE),last_score_update:w.last_score_update,last_interaction:w.last_interaction,last_provocation:w.last_provocation,last_message_id:w.last_message_id,no_roasts:w.no_roasts||w.humour=="no roasts",learned_profanity:w.learned_profanity}
+        Self{name:w.name,score:w.score.unwrap_or(BASE_SCORE),last_score_update:w.last_score_update,last_interaction:w.last_interaction,last_provocation:w.last_provocation,last_message_id:w.last_message_id,no_roasts:w.no_roasts||w.humour=="no roasts",learned_profanity:w.learned_profanity,summary:w.summary,relationships:w.relationships}
     }
 }
 impl Member {
@@ -169,14 +176,35 @@ impl Archive {
     fn empty(bot_id: i64) -> Self {
         Self {version:ARCHIVE_VERSION,bot_id,saved_at:0,groups:BTreeMap::new(),obsolete:Vec::new(),personality:Personality{base_prompt:crate::personality::SYSTEM_PROMPT.to_owned(),additions:Vec::new()}}
     }
+    fn pattern_count(&self)->usize {
+        self.groups.values().flat_map(|g|g.members.values()).filter(|m|m.summary.is_some()).count()
+    }
+    fn prune_patterns(&mut self,at:u64) {
+        for m in self.groups.values_mut().flat_map(|g|g.members.values_mut()) {
+            if let Some(s)=&mut m.summary {s.prune(at);}
+            m.relationships.prune(at);
+        }
+    }
+    // Optional observations must never prevent saving existing scores/personality.
+    fn trim_patterns(&mut self)->bool {
+        let mut ids:Vec<_>=self.groups.iter().flat_map(|(chat,g)|g.members.iter().filter_map(move |(user,m)|m.summary.as_ref().map(|s|(s.last_observed_at,*chat,*user)))).collect();
+        if ids.is_empty(){return false;}
+        ids.sort_unstable();
+        let remove=(ids.len()+1)/2;
+        for (_,chat,user) in ids.into_iter().take(remove) {
+            if let Some(m)=self.groups.get_mut(&chat).and_then(|g|g.members.get_mut(&user)) {m.summary=None;m.relationships=Default::default();}
+        }
+        true
+    }
     fn validate(&self, bot_id:i64) -> Result<()> {
-        if !matches!(self.version,1|2|ARCHIVE_VERSION) || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
+        if !matches!(self.version,1|2|3|ARCHIVE_VERSION) || self.bot_id!=bot_id || self.saved_at>now().saturating_add(300)
             || !self.personality.valid() || self.groups.len()>MAX_GROUPS || self.obsolete.len()>MAX_OLD
             || self.obsolete.iter().any(|id|*id<=0) { bail!("Invalid memory snapshot"); }
+        if self.pattern_count()>MAX_PATTERN_MEMBERS {bail!("Too many member summaries");}
         for (id,g) in &self.groups {
             if *id>=0 || g.name.chars().count()>120 || !VIBES.contains(&g.personality.as_str()) || g.members.len()>MAX_MEMBERS || g.inside_jokes.len()>8 || g.inside_jokes.iter().any(|j|!valid_joke(j)) { bail!("Invalid group memory"); }
             for (user,m) in &g.members {
-                if *user<=0 || !m.valid(now().saturating_add(300)) { bail!("Invalid member memory"); }
+                if *user<=0 || !m.valid(now().saturating_add(300)) || !m.summary.as_ref().map_or(true,|s|s.valid(now().saturating_add(300))) || (m.summary.is_none()&&!m.relationships.is_empty()) || !m.relationships.valid(*user,now().saturating_add(300),|peer|g.members.contains_key(&peer)) { bail!("Invalid member memory"); }
             }
         }
         Ok(())
@@ -278,9 +306,14 @@ impl Memory {
         if let Some(id)=old {if !unresolved.contains(&id){unresolved.push(id);}}
         next.obsolete=unresolved;
         next.saved_at=now();
+        next.prune_patterns(next.saved_at);
         next.validate(next.bot_id)?;
-        let bytes=serde_json::to_vec(&next)?;
-        if bytes.len()>MAX_BYTES {bail!("Memory snapshot exceeds size limit");}
+        let mut bytes=serde_json::to_vec(&next)?;
+        while bytes.len()>MAX_BYTES {
+            if !next.trim_patterns(){bail!("Memory snapshot exceeds size limit");}
+            log::warn!("Trimming optional member observations to fit backup size");
+            bytes=serde_json::to_vec(&next)?;
+        }
         let id=upload(http,token,self.channel,next.bot_id,bytes).await?;
         if let Err(err)=api(http,token,"pinChatMessage",json!({"chat_id":self.channel,"message_id":id,"disable_notification":true})).await {
             let _=api(http,token,"deleteMessage",json!({"chat_id":self.channel,"message_id":id})).await;
@@ -331,19 +364,21 @@ impl Memory {
         api(http,token,"sendMessage",json!({"chat_id":self.channel,"text":response,"disable_notification":true})).await?;
         Ok(())
     }
-    pub async fn context(&self,chat:i64,user:i64,language:crate::reply_style::Language,banter:bool)->Value{
+    pub async fn context(&self,chat:i64,user:i64,language:crate::reply_style::Language,banter:bool,peer:Option<i64>)->Value{
         let s=self.state.lock().await;
         match s.archive.groups.get(&chat){
-            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user).map(|m|json!({"score":m.score,"no_roasts":m.no_roasts,"learned_profanity":m.learned_profanity.iter().filter(|word|banter&&!m.no_roasts&&language.allows(crate::reply_style::vocabulary_language(word))).collect::<Vec<_>>()}))}),
+            Some(g)=>json!({"group":{"name":g.name,"personality":g.personality,"inside_jokes":g.inside_jokes},"current_member":g.members.get(&user).map(|m|json!({"score":m.score,"no_roasts":m.no_roasts,"summary":m.summary.as_ref().map(|s|s.view(now())),"relevant_interaction_pattern":peer.and_then(|p|m.relationships.pattern(p,now())),"learned_profanity":m.learned_profanity.iter().filter(|word|banter&&!m.no_roasts&&language.allows(crate::reply_style::vocabulary_language(word))).collect::<Vec<_>>()}))}),
             None=>Value::Null
         }
     }
     // Identity is observed passively; only direct interactions affect scores.
-    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,direct:bool,role:crate::group_role::Role) {
+    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,direct:bool,role:crate::group_role::Role,bot_id:i64) {
         let mention=format!("@{}",bot_username);
         let cleaned=text.split_whitespace().filter(|word|!word.trim_matches(|c:char|matches!(c,','|'.'|'!'|'?'|':'|';'|'('|')')).eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
         let mut s=self.state.lock().await;
-        observe_profile_with_role(&mut s.archive,chat,user,msg,&cleaned,direct,now(),role);
+        let at=now();
+        observe_profile_with_role(&mut s.archive,chat,user,msg,&cleaned,direct,at,role);
+        observe_patterns(&mut s.archive,chat,user,msg,&cleaned,at,bot_id);
     }
     // Optional group customization only; no enable or member enrollment step.
     pub async fn handle(&self,http:&Client,token:&str,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,role:crate::group_role::Role)->Result<Option<String>>{
@@ -481,6 +516,18 @@ fn observe_profile_with_role(archive:&mut Archive,chat:i64,user:i64,msg:&Value,t
     }
     if m.score!=previous_score{m.last_score_update=at;}
 }
+fn observe_patterns(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,at:u64,bot_id:i64) {
+    use crate::member_patterns::{eligible,directed_signal,target_user};
+    if chat>=0||user<=0||user==bot_id||!eligible(msg,text,at){return;}
+    let Some(group)=archive.groups.get(&chat) else{return;};
+    let Some(member)=group.members.get(&user) else{return;};
+    if member.summary.is_none()&&archive.pattern_count()>=MAX_PATTERN_MEMBERS{return;}
+    let peer=target_user(msg,bot_id).filter(|id|*id!=user&&group.members.contains_key(id));
+    let Some(m)=archive.groups.get_mut(&chat).and_then(|g|g.members.get_mut(&user)) else{return;};
+    if m.summary.get_or_insert_with(Default::default).observe(msg,text,at) {
+        if let Some(peer)=peer {if let Some(delta)=directed_signal(msg,text,peer){m.relationships.record(peer,delta,at);}}
+    }
+}
 fn refresh(m:&mut Member,msg:&Value) {
     let first=msg["from"]["first_name"].as_str().unwrap_or("member");
     let last=msg["from"]["last_name"].as_str().unwrap_or("");
@@ -491,6 +538,25 @@ fn refresh(m:&mut Member,msg:&Value) {
 mod tests {
     use super::*;
     fn event(id:i64,at:u64)->Value{json!({"message_id":id,"date":at,"chat":{"title":"Test"},"from":{"first_name":"One"}})}
+    #[test]fn observations_survive_json_roundtrip_and_stay_group_local(){
+        let at=now();
+        let mut a=Archive::empty(42);
+        let g=a.groups.entry(-1001).or_insert_with(||Group{personality:"mixed".into(),..Group::default()});
+        g.members.insert(7,Member::default());g.members.insert(8,Member::default());
+        for i in 1..=3 {
+            let t=at.saturating_sub(180)+i*60;
+            let msg=json!({"message_id":i,"date":t,"from":{"id":7,"is_bot":false},"reply_to_message":{"from":{"id":8,"is_bot":false}}});
+            observe_patterns(&mut a,-1001,7,&msg,"thanks",t,42);
+        }
+        let saved=serde_json::to_vec(&a).unwrap();
+        let mut b:Archive=serde_json::from_slice(&saved).unwrap();
+        b.validate(42).unwrap();
+        assert_eq!(b.groups[&-1001].members[&7].relationships.pattern(8,at),Some("repeated friendly exchanges"));
+        assert!(b.groups[&-1001].members[&8].summary.is_none());
+        assert!(b.trim_patterns());
+        assert!(b.groups[&-1001].members[&7].summary.is_none());
+        assert_eq!(b.groups[&-1001].members[&7].score,BASE_SCORE);
+    }
     #[test]fn stable_identity_and_group_isolation(){
         let mut a=Archive::empty(42);
         let g=a.groups.entry(-1001).or_insert_with(||Group{personality:"mixed".into(),..Group::default()});
