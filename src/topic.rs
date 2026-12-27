@@ -7,7 +7,7 @@ const HOURLY:usize=3;
 const DAILY:usize=12;
 const CHANCE:u64=35;
 
-pub const PROMPT:&str="You are considering joining a public group discussion without being mentioned. The current message is NOT addressed to you; the supplied recent messages are the only context. Do not assume the people know you, invent facts, infer anyone's private sexual interests, or make personal or sexual remarks about members. Only offer a brief, useful, non-graphic general comment or mild joke if it naturally fits. Do not provide explicit sexual content, target anyone with adult jokes, discuss personal sexual experiences, use external tools, or comment on sensitive situations. If unsure, the discussion is private or serious, the topic is ambiguous, the conversation does not need you, or you would only repeat what was said, output exactly [SKIP]. Otherwise output at most one short sentence, no links, no names, and no invented facts.";
+pub const PROMPT:&str="You are considering joining a public group discussion without being mentioned. The current message is NOT addressed to you; the supplied recent messages are the only context. Do not assume the people know you, invent facts, infer anyone's private sexual interests, or make personal or sexual remarks about members. Only offer a brief, useful, non-graphic general comment or mild joke if it naturally fits. No unsolicited flirting, personal teasing or roasts. Do not provide explicit sexual content, target anyone with adult jokes, discuss personal sexual experiences, use external tools, or comment on sensitive situations. If unsure, the discussion is private or serious, the topic is ambiguous, the conversation does not need you, or you would only repeat what was said, output exactly [SKIP]. Otherwise output at most one short sentence, no links, no names, and no invented facts.";
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
 enum Topic { Explicit, Corn, None }
@@ -28,7 +28,7 @@ fn sensitive(text:&str)->bool{
 }
 fn quiet_request(text:&str,username:&str)->bool{
     let l=text.to_lowercase();
-    (l.contains("momo") || l.contains(username.to_lowercase().as_str()) || l.contains("bot")) &&
+    (l.contains("sweety") || l.contains("momo") || l.contains(username.to_lowercase().as_str()) || l.contains("bot")) &&
         ["stop replying","stop talking","stop jumping in","stop joining","stay out","don't reply","do not reply","don't join","do not join","no bot","shut up","leave us alone","be quiet"].iter().any(|p|l.contains(*p))
 }
 fn open_conversation(msg:&Value,text:&str)->bool{
