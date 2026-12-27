@@ -339,25 +339,35 @@ impl Memory {
         }
     }
     // Identity is observed passively; only direct interactions affect scores.
-    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,direct:bool) {
+    pub async fn observe(&self,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,direct:bool,role:crate::group_role::Role) {
         let mention=format!("@{}",bot_username);
         let cleaned=text.split_whitespace().filter(|word|!word.trim_matches(|c:char|matches!(c,','|'.'|'!'|'?'|':'|';'|'('|')')).eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
         let mut s=self.state.lock().await;
-        observe_profile(&mut s.archive,chat,user,msg,&cleaned,direct,now());
+        observe_profile_with_role(&mut s.archive,chat,user,msg,&cleaned,direct,now(),role);
     }
     // Optional group customization only; no enable or member enrollment step.
-    pub async fn handle(&self,http:&Client,token:&str,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str)->Result<Option<String>>{
+    pub async fn handle(&self,http:&Client,token:&str,chat:i64,user:i64,msg:&Value,text:&str,bot_username:&str,role:crate::group_role::Role)->Result<Option<String>>{
         let mention=format!("@{}",bot_username);
         let cleaned=text.split_whitespace().filter(|word|!word.eq_ignore_ascii_case(&mention)).collect::<Vec<_>>().join(" ");
         let lower=cleaned.trim().to_lowercase();
         let group_action=lower=="clear group jokes" || lower.starts_with("group personality: ") || lower.starts_with("group joke: ");
         if !group_action {return Ok(None);}
-        let admins=api(http,token,"getChatAdministrators",json!({"chat_id":chat})).await?;
-        if !admins.as_array().map_or(false,|a|a.iter().any(|m|m["user"]["id"].as_i64()==Some(user))) {
-            return Ok(Some("Only group admins can change group memory settings.".to_owned()));
-        }
+        if !role.can_moderate(){return Ok(Some("Only verified group admins can change group memory settings.".to_owned()));}
+        // Recheck named privileges at the time of the actual mutation, not
+        // merely the conversational role cache. Anonymous authority is supplied
+        // by Telegram's sender_chat equal to this group, never a claimed name.
+        if role!=crate::group_role::Role::AnonymousAdmin {
+            let admins=match tokio::time::timeout(Duration::from_secs(5),api(http,token,"getChatAdministrators",json!({"chat_id":chat}))).await{
+                Ok(Ok(value))=>value,
+                _=>return Ok(Some("Could not verify admin permissions. Try again.".to_owned())),
+            };
+            if !admins.as_array().map_or(false,|a|a.iter().any(|m|m["user"]["id"].as_i64()==Some(user)&&matches!(m["status"].as_str(),Some("creator"|"administrator")))){
+                return Ok(Some("Only verified group admins can change group memory settings.".to_owned()));
+            }
+        }else if !crate::group_role::anonymous_admin(msg){return Ok(Some("Could not verify anonymous admin.".to_owned()));}
         let mut s=self.state.lock().await;
-        let Some(g)=s.archive.groups.get_mut(&chat) else{return Ok(Some("Group memory limit reached.".to_owned()));};
+        if !s.archive.groups.contains_key(&chat)&&s.archive.groups.len()>=MAX_GROUPS{return Ok(Some("Group memory limit reached.".to_owned()));}
+        let g=s.archive.groups.entry(chat).or_insert_with(||Group{name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),personality:"mixed".into(),inside_jokes:Vec::new(),members:BTreeMap::new()});
         g.name=clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120);
         if lower=="clear group jokes" || lower.starts_with("group joke: ") {
             if lower=="clear group jokes" {g.inside_jokes.clear();}
@@ -415,7 +425,11 @@ pub fn strong_attack(text:&str)->bool{
     w.starts_with(&["fuck","you"])||w.starts_with(&["fuck","off"])||w.starts_with(&["screw","you"])||
         (matches!(classify(text),Interaction::Curse|Interaction::Insult)&&!crate::reply_style::greeting_with_insult(text))
 }
-fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,direct:bool,at:u64) {
+#[cfg(test)]
+fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,direct:bool,at:u64){
+    observe_profile_with_role(archive,chat,user,msg,text,direct,at,crate::group_role::Role::Member);
+}
+fn observe_profile_with_role(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,direct:bool,at:u64,role:crate::group_role::Role) {
     if chat>=0||user<=0{return;}
     if !archive.groups.contains_key(&chat)&&archive.groups.len()>=MAX_GROUPS{return;}
     let g=archive.groups.entry(chat).or_insert_with(||Group{name:clip(msg["chat"]["title"].as_str().unwrap_or("Group"),120),personality:"mixed".into(),inside_jokes:Vec::new(),members:BTreeMap::new()});
@@ -428,6 +442,18 @@ fn observe_profile(archive:&mut Archive,chat:i64,user:i64,msg:&Value,text:&str,d
     let Some(sent)=msg["date"].as_u64() else{return;};
     if sent>at.saturating_add(10)||at.saturating_sub(sent)>600{return;}
     m.last_message_id=id;
+    // Privileged scores remain unchanged, including decay; an unknown role is
+    // also fail-safe. Update interaction time so a demotion does not count
+    // active admin time as inactivity. Opt-out is honored for every role.
+    if !role.score_mutable(){
+        let can_learn=m.last_interaction==0||at.saturating_sub(m.last_interaction)>=SCORE_COOLDOWN;
+        m.last_interaction=at;
+        if classify(text)==Interaction::OptOut{m.no_roasts=true;}
+        if can_learn&&role==crate::group_role::Role::Admin&&matches!(classify(text),Interaction::Insult|Interaction::Curse){
+            let lower=text.to_lowercase();m.learn(&tokens(&lower));
+        }
+        return;
+    }
     let previous_score=m.score;
     let ready=m.last_score_update==0||at.saturating_sub(m.last_score_update)>=SCORE_COOLDOWN;
     m.decay(at);
@@ -558,6 +584,20 @@ mod tests {
         assert!(restored.valid(100));
         assert_eq!(restored.learned_profanity.len(),3);
         assert!(serde_json::from_value::<Member>(json!({"learned_profanity":{"english":["bakwas"]}})).is_err());
+    }
+    #[test]fn protected_roles_preserve_scores_and_demotion_resumes(){
+        use crate::group_role::Role;
+        let mut a=Archive::empty(42);let at=10000;
+        observe_profile(&mut a,-1001,7,&event(1,at),"fuck you",true,at);
+        assert_eq!(a.groups[&-1001].members[&7].score,5);
+        observe_profile_with_role(&mut a,-1001,7,&event(2,at+61),"fuck you",true,at+61,Role::Admin);
+        observe_profile_with_role(&mut a,-1001,7,&event(3,at+122),"fuck you",true,at+122,Role::Owner);
+        observe_profile_with_role(&mut a,-1001,7,&event(4,at+183),"fuck you",true,at+183,Role::Unknown);
+        assert_eq!(a.groups[&-1001].members[&7].score,5);
+        observe_profile_with_role(&mut a,-1001,7,&event(5,at+184),"don't roast me",true,at+184,Role::Admin);
+        assert!(a.groups[&-1001].members[&7].no_roasts);
+        observe_profile_with_role(&mut a,-1001,7,&event(6,at+400),"fuck you",true,at+400,Role::Member);
+        assert_eq!(a.groups[&-1001].members[&7].score,7);
     }
     #[test]fn invalid_snapshot_rejected(){
         let mut a=Archive::empty(42);
