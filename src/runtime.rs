@@ -233,7 +233,9 @@ impl App {
         let line = format!("{}: {}",sender(msg),bounded(text,1500));
         if kind!="private" && msg["sender_chat"].is_null() {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
-                memory.observe(chat_id,user,msg,text,&self.username).await;
+                // A reply to another member that happens to mention the bot is ambiguous.
+                let direct=addressed && (msg["reply_to_message"].is_null() || msg["reply_to_message"]["from"]["id"].as_i64()==Some(self.bot_id));
+                memory.observe(chat_id,user,msg,text,&self.username,direct).await;
             }
         }
         if let Some(cmd) = command(text,&self.username) {
@@ -242,13 +244,13 @@ impl App {
                 "/start" => self.send(chat_id,msg_id,thread,"Momo here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
-                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember basic chat profiles in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
+                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember interaction scores and limited slang in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
                     }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
                     self.send(chat_id,msg_id,thread,help).await?;
                 },
                 "/reset" => {
                     state.turns.clear(); state.recent.clear(); state.topic.clear_context();
-                    self.send(chat_id,msg_id,thread,"Recent chat cleared. Long-term profiles are unchanged.").await?;
+                    self.send(chat_id,msg_id,thread,"Recent chat cleared. Long-term scores and preferences are unchanged.").await?;
                 }
                 _ => {}
             }
@@ -652,10 +654,10 @@ mod tests {
         let mut chat = Chat::default();
         push(&mut chat.recent,"Member: old game discussion".to_owned(),RECENT);
         push(&mut chat.turns,("Member: old topic".to_owned(),"Old reply".to_owned()),HISTORY);
-        let input: Value = serde_json::from_str(&context_input(&chat,"Member: hey!",Some("Momo: hello"),json!({"current_member":{"humour":"savage"}}))).unwrap();
+        let input: Value = serde_json::from_str(&context_input(&chat,"Member: hey!",Some("Momo: hello"),json!({"current_member":{"score":8,"no_roasts":false}}))).unwrap();
         assert_eq!(input["current_addressed_message"],"Member: hey!");
         assert_eq!(input["quoted_reply"],"Momo: hello");
-        assert_eq!(input["long_term_memory"]["current_member"]["humour"],"savage");
+        assert_eq!(input["long_term_memory"]["current_member"]["score"],8);
         assert_eq!(input["ambient_group_context"][0],"Member: old game discussion");
         assert_eq!(input["previous_exchanges"][0]["assistant"],"Old reply");
         let without_quote: Value = serde_json::from_str(&context_input(&chat,"Member: hi",None,Value::Null)).unwrap();
