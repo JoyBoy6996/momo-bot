@@ -16,6 +16,7 @@ struct Chat {
     recent: VecDeque<String>,
     topic: crate::topic::State,
     roles: crate::group_role::Cache,
+    defense: crate::owner_defense::State,
 }
 #[derive(Default)]
 struct Seen {
@@ -43,6 +44,7 @@ struct App {
     gemini_fallback: Option<(String,String,u32)>,
     cloudflare_fallback: Option<(String,String,u32)>,
     topic_activation: bool,
+    owner_defense: bool,
 }
 
 fn bounded(s: &str, limit: usize) -> String { s.chars().take(limit).collect() }
@@ -279,7 +281,21 @@ impl App {
         let addressed = targets(msg,text,self.bot_id,&self.username);
         let Some(state) = self.chat_state(chat_id).await else { return Ok(()) };
         let mut state = state.lock().await;
-        let role=if addressed {self.verified_role(&mut state.roles,msg,chat_id,false).await}else{crate::group_role::Role::Unknown};
+        let now=crate::topic::now();
+        let group_defense=self.owner_defense&&kind!="private";
+        if group_defense{state.defense.observe_reply(msg,thread,now);}
+        let control=if group_defense&&msg["sender_chat"].is_null()&&msg["forward_origin"].is_null()&&msg["via_bot"].is_null()&&msg["quote"].is_null()&&
+            msg["date"].as_u64().map_or(false,|t|now.saturating_sub(t)<=120&&t<=now.saturating_add(10)){
+            crate::owner_defense::control(&crate::reply_style::clean(text,&self.username))
+        }else{None};
+        let defense_candidate=group_defense&&!addressed&&!state.defense.paused()&&crate::owner_defense::potential(msg,text,now);
+        let role=if addressed||defense_candidate||control.is_some(){self.verified_role(&mut state.roles,msg,chat_id,false).await}else{crate::group_role::Role::Unknown};
+        if let Some(enabled)=control{
+            if role==crate::group_role::Role::Owner&&self.verified_role(&mut state.roles,msg,chat_id,true).await==crate::group_role::Role::Owner{
+                state.defense.set_enabled(enabled);
+                return Ok(());
+            }
+        }
         let display=if anonymous {"Anonymous group admin".to_owned()}else{sender(msg)};
         let line = format!("{}: {}",display,bounded(text,1500));
         if kind!="private" && msg["sender_chat"].is_null() {
@@ -322,6 +338,39 @@ impl App {
             })).await {log::warn!("Acknowledgement reaction not delivered: {}",err);}
             if kind!="private" {push(&mut state.recent,line,RECENT);}
             return Ok(());
+        }
+        // Unsolicited owner defense is independent of adult-topic activation.
+        // It uses only a verified owner target and the current attack, with no
+        // score adjustment, web search, memory profile, or second reply path.
+        if defense_candidate&&matches!(role,crate::group_role::Role::Admin|crate::group_role::Role::Member){
+            if let Some(owner)=state.roles.owner(std::time::Instant::now()){
+                if let Some(attack)=crate::owner_defense::attack(msg,text,&owner,now){
+                    let user=msg["from"]["id"].as_i64().unwrap_or(0);
+                    let language=crate::reply_style::detect(&attack);
+                    let opted_out=if let Some(memory)=&self.memory{
+                        memory.context(chat_id,user,language,false).await["current_member"]["no_roasts"]==true
+                    }else{false};
+                    if !opted_out&&state.defense.reserve(owner.id,user,thread,msg_id,now){
+                        let input=json!({"activation":"owner_defense","current_addressed_message":bounded(&attack,160),"long_term_memory":null,"quoted_reply":null,"previous_exchanges":[],"ambient_group_context":[]}).to_string();
+                        let prompt=format!("{}\n\n{}\nCURRENT RESPONSE LANGUAGE: {}",crate::personality::SYSTEM_PROMPT,crate::owner_defense::PROMPT,language.hint());
+                        if let Ok(answer)=self.generate_reply(&input,&prompt,false).await{
+                            let recent=state.turns.iter().map(|(_,a)|a.as_str()).collect::<Vec<_>>();
+                            if crate::owner_defense::usable(&answer)&&!state.defense.repeated(&answer)&&
+                                crate::reply_style::validate(&attack,language,&answer,&recent,true,false).is_ok()&&
+                                crate::reply_style::validate_role(&attack,&answer,role).is_ok()&&
+                                crate::reply_style::validate_soft_banter(&attack,&answer,true,false).is_ok(){
+                                // Never fall back to an orphaned unsolicited message
+                                // if the attack was deleted or its topic closed.
+                                let mut payload=message_payload(chat_id,msg_id,thread,answer.trim());
+                                payload["reply_parameters"]["allow_sending_without_reply"]=json!(false);
+                                if self.telegram("sendMessage",payload).await.is_ok(){state.defense.record(&answer);}
+                            }
+                        }
+                    }
+                    push(&mut state.recent,line,RECENT);
+                    return Ok(());
+                }
+            }
         }
         let topic_context=if self.topic_activation && kind!="private" {
             state.topic.consider(msg,text,thread,addressed,&self.username,crate::topic::now(),crate::topic::sample(chat_id,msg_id))
@@ -669,7 +718,8 @@ pub async fn run() -> Result<()> {
         None=>None,
     };
     let topic_activation=env::var("TOPIC_ACTIVATION_ENABLED").map_or(true,|v|v.eq_ignore_ascii_case("true"));
-    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback,cloudflare_fallback,topic_activation});
+    let owner_defense=env::var("OWNER_DEFENSE_ENABLED").map_or(true,|v|v.eq_ignore_ascii_case("true"));
+    let app=Arc::new(App{http,token,key,provider,tavily_key,model,max_tokens,secret,bot_id,username,chats:Mutex::new(HashMap::new()),seen:Mutex::new(Seen::default()),slots:Semaphore::new(8),memory,cloudflare_account,gemini_fallback,cloudflare_fallback,topic_activation,owner_defense});
     if app.memory.is_some(){
         let app=app.clone();
         tokio::spawn(async move {
