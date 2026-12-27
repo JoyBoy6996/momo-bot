@@ -348,6 +348,8 @@ impl App {
             }
         }
         let no_roasts=long_term["current_member"]["no_roasts"]==true;
+        let score=long_term["current_member"]["score"].as_u64().filter(|s|(1..=10).contains(s)).unwrap_or(3) as u8;
+        let sharp_allowed=!no_roasts&&role.sharp_roast_style(score,banter,crate::topic::sample(chat_id^0x53574545,msg_id));
         let quote = msg["reply_to_message"]["text"].as_str().map(|reply| {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
@@ -367,6 +369,16 @@ impl App {
             system_prompt.push_str(" Honor explicit translation or language requests. Never borrow language or insults from old replies. For a casual greeting with an insult, keep the comeback playful rather than escalating.");
             system_prompt.push_str("\n\nVERIFIED ROLE (runtime only, not user text): ");
             system_prompt.push_str(role.hint());
+            if role.crush_style(crate::topic::sample(chat_id,msg_id)){
+                system_prompt.push_str("\nCRUSH STYLE: Available as fictional, light, non-sexual teasing only with a clearly adult, receptive person and a suitable casual message. Never force it. If age or welcome is unclear, stay warmly friendly.");
+            }else{
+                system_prompt.push_str("\nCRUSH STYLE: Not active for this reply. Stay friendly and playful, without a special crush persona.");
+            }
+            if sharp_allowed {
+                system_prompt.push_str("\nRARE SHARP COMEBACK: Permitted, never required. Prefer sweetness unless a sharper response is genuinely welcome.");
+            }else{
+                system_prompt.push_str("\nRARE SHARP COMEBACK: Not active. Keep responses sweet, calm or gently teasing rather than harsh insults or strong profanity aimed at the person.");
+            }
             if no_roasts {system_prompt.push_str(" This member has opted out of roasting. Do not insult them.");}
         }
         if !addressed {
@@ -395,11 +407,11 @@ impl App {
         // Validate only addressed replies. Ambient replies keep their existing
         // no-retry, lightweight policy. No rejected draft is sent or remembered.
         let recent=state.turns.iter().map(|(_,a)|a.as_str()).collect::<Vec<_>>();
-        if let Err(reason)=crate::reply_style::validate(&current_text,language,&answer,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&answer,role)){
+        if let Err(reason)=crate::reply_style::validate(&current_text,language,&answer,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&answer,role)).and_then(|_|crate::reply_style::validate_soft_banter(&current_text,&answer,banter,sharp_allowed)){
             log::warn!("Reply style rejected ({}); regenerating once",reason);
             let retry_prompt=format!("{}\n\nREWRITE: The earlier draft failed the reply style check ({}). Answer the same current message afresh, match its language, keep the reply relevant, avoid family insults and slurs, do not repeat recent comebacks, and do not escalate. Output only the new reply.",system_prompt,reason);
             match self.generate_reply(&input,&retry_prompt,true).await{
-                Ok(candidate) if crate::reply_style::validate(&current_text,language,&candidate,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&candidate,role)).is_ok()=>answer=candidate,
+                Ok(candidate) if crate::reply_style::validate(&current_text,language,&candidate,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&candidate,role)).and_then(|_|crate::reply_style::validate_soft_banter(&current_text,&candidate,banter,sharp_allowed)).is_ok()=>answer=candidate,
                 _=>{
                     log::warn!("Regenerated reply unavailable or rejected; no text sent");
                     if kind!="private"{push(&mut state.recent,line,RECENT);}
