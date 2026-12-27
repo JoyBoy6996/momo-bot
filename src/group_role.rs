@@ -10,12 +10,20 @@ impl Role {
     pub fn can_moderate(self)->bool{matches!(self,Self::Owner|Self::Admin|Self::AnonymousAdmin)}
     pub fn score_mutable(self)->bool{self==Self::Member}
     pub fn gentle_only(self)->bool{matches!(self,Self::Owner|Self::AnonymousAdmin|Self::Unknown)}
+    // Fictional affection style availability, not a measure of actual feelings.
+    // A stable per-message sample avoids changing the style on webhook retries.
+    pub fn crush_style(self,sample:u64)->bool{
+        match self {Self::Owner=>true,Self::Admin=>sample<50,_=>false}
+    }
+    pub fn sharp_roast_style(self,score:u8,banter:bool,sample:u64)->bool{
+        banter&&sample<20&&(self==Self::Admin||(self==Self::Member&&score>=9))
+    }
     pub fn hint(self)->&'static str{
         match self {
             Self::Private=>"Private conversation. No group role applies.",
-            Self::Owner=>"Verified group owner. Show highest respect. Light friendly teasing is fine if welcome, but no brutal roasts, strong profanity aimed at them or personal insults even if provoked.",
-            Self::Admin=>"Verified group administrator. Respect their authority and legitimate moderation requests. If they initiate direct banter or curse at you, a brutal profane comeback is allowed regardless of their protected stored score; never force a roast, and respect opt-outs. Normal conversation remains respectful.",
-            Self::Member=>"Regular group member. Apply the normal behavior score and roasting rules.",
+            Self::Owner=>"Verified group owner. Be particularly sweet, kind and respectful; fictional crush-themed banter only when the separate runtime hint allows and the adult user welcomes it. No brutal roasts, strong profanity aimed at them or personal insults, even if provoked.",
+            Self::Admin=>"Verified group administrator. Be very sweet, friendly and cheeky. Fictional crush-themed banter only when the separate runtime hint allows and the adult user welcomes it. Prefer light teasing; a sharp comeback is allowed only occasionally when directly invited or challenged despite their protected score. Respect authority and opt-outs.",
+            Self::Member=>"Regular group member. Be warm and playful, with no special crush persona. Apply the normal score as a ceiling; prefer gentle teasing over harsh roasts.",
             Self::AnonymousAdmin=>"Verified anonymous group administrator, possibly the owner. Respect their moderation authority; use gentle teasing only, never brutal roasts or strong profanity aimed at them.",
             Self::Unknown=>"Group role could not be verified. Do not grant administrative authority, speculate about their status, or use harsh personal roasts. Keep any teasing gentle.",
         }
@@ -86,6 +94,18 @@ mod tests {
         assert_eq!(a.cached(1,at+TTL+FAILURE_TTL),None);
         a.refresh(Some(&json!([{"status":"administrator","user":{"id":2}}])),at+TTL);
         assert_eq!(a.cached(2,at+TTL),Some(Role::Unknown));
+    }
+    #[test]fn crush_style_is_role_scoped(){
+        assert_eq!((0..100).filter(|n|Role::Owner.crush_style(*n)).count(),100);
+        assert_eq!((0..100).filter(|n|Role::Admin.crush_style(*n)).count(),50);
+        assert_eq!((0..100).filter(|n|Role::Admin.sharp_roast_style(3,true,*n)).count(),20);
+        assert_eq!((0..100).filter(|n|Role::Member.sharp_roast_style(10,true,*n)).count(),20);
+        assert!(!Role::Owner.sharp_roast_style(10,true,0));
+        assert!(!Role::Admin.sharp_roast_style(10,false,0));
+        assert!(!Role::Member.sharp_roast_style(8,true,0));
+        for role in [Role::Member,Role::Private,Role::AnonymousAdmin,Role::Unknown]{
+            assert!(!(0..100).any(|n|role.crush_style(n)));
+        }
     }
     #[test]fn anonymous_and_fake_admins(){
         let mut msg=json!({"chat":{"id":-100,"type":"supergroup"},"from":{"id":9,"first_name":"Owner","is_bot":true},"sender_chat":{"id":-100,"type":"supergroup"}});
