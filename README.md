@@ -1,6 +1,6 @@
 # Sweety — Telegram group chatbot
 
-Customized Rust fork of [Lyther/momo-bot](https://github.com/Lyther/momo-bot). Powered by Google Gemini by default; xAI Grok remains an optional provider. Politically neutral researcher and fact-checker with live web access; Sweety is a feminine, clever, charming and mischievous AI persona with welcome-only playful teasing, savage comebacks, debate, research and serious answers; occasional profanity, adaptive response length and automatic language matching. Text only.
+Customized Rust fork of [Lyther/momo-bot](https://github.com/Lyther/momo-bot). Powered by Google Gemini by default; xAI Grok remains an optional provider. Politically neutral researcher and fact-checker with live web access; Sweety is a feminine, clever, charming and mischievous AI persona with sweet talk, welcome-only playful flirting, light teasing and occasional sharp comebacks, debate, research and serious answers; occasional profanity, adaptive response length and automatic language matching. Text only.
 
 ## Behaviour
 - In groups, responds to its exact Telegram @mention, a reply to its own message, or a command explicitly addressed to it (or sent in reply). Optional conservative topic activation can also join certain open group conversations.
@@ -59,3 +59,7 @@ When a human directly replies to a Sweety message with a short standalone acknow
 ## Group administrator awareness
 
 Telegram group admin lists are cached per group for five minutes; errors expire after 30 seconds and use conservative unknown-role behavior. Owners get respectful, light teasing only; verified admins can receive brutal comebacks when directly inviting banter, and both owners/admins keep their stored scores unchanged while privileged. Ordinary members retain normal score behavior. Anonymous posts on behalf of the same group may moderate but are treated gently because the owner and admin cannot be distinguished; no member profile is attached to those posts. Named privileged group-management actions recheck Telegram at execution time. Roles are not stored in JSON. Promotions/demotions reflect on cache refresh. No role or owner preference overrides factual accuracy, neutrality or opt-outs. The response guard is heuristic, not a guarantee of model behavior.
+
+### Sweety 2.0 tone
+
+Warm, humble replies and low roasting are the default. Verified owners have fictional crush-style availability on all eligible replies; verified admins have a stable 50% per-message availability gate, and other roles have no special crush persona. Availability is not an obligation to flirt: use only welcome, light, non-sexual adult banter, stay friendly if age or interest is unclear, and put serious answers first. Scores, admin permissions, backups and political neutrality are unchanged. Strong comebacks are available on at most a 20% deterministic gate for direct banter from admins or regular members with scores 9–10; opt-outs and owner protection always win. The existing reply guard checks the gentle default, but the style remains partly prompt-driven, not a guarantee that every model response matches the intended tone.
