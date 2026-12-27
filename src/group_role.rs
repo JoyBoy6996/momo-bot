@@ -55,9 +55,12 @@ fn parse_admins(value:&Value)->Option<HashMap<i64,Role>>{
     if owners!=1{return None;}
     Some(map)
 }
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct OwnerInfo{pub id:i64,pub username:Option<String>}
 #[derive(Default)]
 pub struct Cache {
     roles:Option<HashMap<i64,Role>>,
+    owner:Option<OwnerInfo>,
     expires:Option<Instant>,
 }
 impl Cache {
@@ -65,8 +68,16 @@ impl Cache {
         if self.expires.map_or(true,|expires|at>=expires){return None;}
         Some(self.roles.as_ref().map_or(Role::Unknown,|roles|roles.get(&user).copied().unwrap_or(Role::Member)))
     }
+    pub fn owner(&self,at:Instant)->Option<OwnerInfo>{
+        if self.expires.map_or(true,|expires|at>=expires){return None;}
+        self.owner.clone()
+    }
     pub fn refresh(&mut self,result:Option<&Value>,at:Instant){
         self.roles=result.and_then(parse_admins);
+        self.owner=self.roles.as_ref().and_then(|map|map.iter().find(|(_,r)|**r==Role::Owner)).map(|(&id,_)|{
+            let username=result.and_then(Value::as_array).and_then(|list|list.iter().find(|m|m["user"]["id"].as_i64()==Some(id))).and_then(|m|m["user"]["username"].as_str()).filter(|u|!u.is_empty()&&u.len()<=32&&u.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_')).map(str::to_owned);
+            OwnerInfo{id,username}
+        });
         self.expires=Some(at+if self.roles.is_some(){TTL}else{FAILURE_TTL});
     }
 }
@@ -94,6 +105,14 @@ mod tests {
         assert_eq!(a.cached(1,at+TTL+FAILURE_TTL),None);
         a.refresh(Some(&json!([{"status":"administrator","user":{"id":2}}])),at+TTL);
         assert_eq!(a.cached(2,at+TTL),Some(Role::Unknown));
+    }
+    #[test]fn owner_username_comes_from_verified_snapshot(){
+        let at=Instant::now();let mut cache=Cache::default();
+        cache.refresh(Some(&json!([{"status":"creator","user":{"id":7,"username":"OwnerName"}}])),at);
+        assert_eq!(cache.owner(at),Some(OwnerInfo{id:7,username:Some("OwnerName".into())}));
+        assert!(cache.owner(at+TTL).is_none());
+        cache.refresh(None,at);
+        assert!(cache.owner(at).is_none());
     }
     #[test]fn crush_style_is_role_scoped(){
         assert_eq!((0..100).filter(|n|Role::Owner.crush_style(*n)).count(),100);
