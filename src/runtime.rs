@@ -15,6 +15,7 @@ struct Chat {
     turns: VecDeque<(String, String)>,
     recent: VecDeque<String>,
     topic: crate::topic::State,
+    roles: crate::group_role::Cache,
 }
 #[derive(Default)]
 struct Seen {
@@ -249,9 +250,28 @@ impl App {
             _=>self.grok(input,system_prompt,addressed).await,
         }
     }
+    async fn verified_role(&self,cache:&mut crate::group_role::Cache,msg:&Value,chat:i64,force:bool)->crate::group_role::Role{
+        use crate::group_role::Role;
+        if msg["chat"]["type"]=="private"{return Role::Private;}
+        if crate::group_role::anonymous_admin(msg){return Role::AnonymousAdmin;}
+        if !msg["sender_chat"].is_null(){return Role::Unknown;}
+        let Some(user)=msg["from"]["id"].as_i64().filter(|id|*id>0) else{return Role::Unknown;};
+        if !force {
+            if let Some(role)=cache.cached(user,std::time::Instant::now()){return role;}
+        }
+        let result=tokio::time::timeout(Duration::from_secs(5),self.telegram("getChatAdministrators",json!({"chat_id":chat}))).await;
+        let value=match result{
+            Ok(Ok(value))=>Some(value),
+            _=>{log::warn!("Group admin verification unavailable; using conservative defaults");None}
+        };
+        let at=std::time::Instant::now();
+        cache.refresh(value.as_ref(),at);
+        cache.cached(user,at).unwrap_or(Role::Unknown)
+    }
     async fn handle(&self, msg: &Value) -> Result<()> {
         let kind = msg["chat"]["type"].as_str().unwrap_or("");
-        if !matches!(kind,"private"|"group"|"supergroup") || msg["from"]["is_bot"] == true { return Ok(()); }
+        let anonymous=crate::group_role::anonymous_admin(msg);
+        if !matches!(kind,"private"|"group"|"supergroup") || (msg["from"]["is_bot"] == true && !anonymous) { return Ok(()); }
         let Some(text) = msg["text"].as_str() else { return Ok(()) };
         let Some(chat_id) = msg["chat"]["id"].as_i64() else { return Ok(()) };
         let Some(msg_id) = msg["message_id"].as_i64() else { return Ok(()) };
@@ -259,12 +279,14 @@ impl App {
         let addressed = targets(msg,text,self.bot_id,&self.username);
         let Some(state) = self.chat_state(chat_id).await else { return Ok(()) };
         let mut state = state.lock().await;
-        let line = format!("{}: {}",sender(msg),bounded(text,1500));
+        let role=if addressed {self.verified_role(&mut state.roles,msg,chat_id,false).await}else{crate::group_role::Role::Unknown};
+        let display=if anonymous {"Anonymous group admin".to_owned()}else{sender(msg)};
+        let line = format!("{}: {}",display,bounded(text,1500));
         if kind!="private" && msg["sender_chat"].is_null() {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
                 // A reply to another member that happens to mention the bot is ambiguous.
                 let direct=addressed && (msg["reply_to_message"].is_null() || msg["reply_to_message"]["from"]["id"].as_i64()==Some(self.bot_id));
-                memory.observe(chat_id,user,msg,text,&self.username,direct).await;
+                memory.observe(chat_id,user,msg,text,&self.username,direct,role).await;
             }
         }
         if let Some(cmd) = command(text,&self.username) {
@@ -273,11 +295,17 @@ impl App {
                 "/start" => self.send(chat_id,msg_id,thread,"Sweety here. Mention me or reply whenever you want to chat.").await?,
                 "/help" => {
                     let help=if self.memory.is_some() && kind!="private" {
-                        "Mention me or reply to me. /start, /help, /reset (recent chat only). Long-term group memory is automatic; I remember interaction scores and limited slang in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
-                    }else{"Mention me or reply to me. /start, /help, /reset (recent chat only)."};
+                        "Mention me or reply to me. /start, /help, /reset (group admins only in groups; recent chat only). Long-term group memory is automatic; I remember interaction scores and limited slang in the configured private backup channel. I may occasionally join a relevant public topic if enabled."
+                    }else{"Mention me or reply to me. /start, /help, /reset (group admins only in groups; recent chat only)."};
                     self.send(chat_id,msg_id,thread,help).await?;
                 },
                 "/reset" => {
+                    if kind!="private" {
+                        if !role.can_moderate()||!self.verified_role(&mut state.roles,msg,chat_id,true).await.can_moderate(){
+                            self.send(chat_id,msg_id,thread,"Only verified group admins can reset the group conversation.").await?;
+                            return Ok(());
+                        }
+                    }
                     state.turns.clear(); state.recent.clear(); state.topic.clear_context();
                     self.send(chat_id,msg_id,thread,"Recent chat cleared. Long-term scores and preferences are unchanged.").await?;
                 }
@@ -306,13 +334,17 @@ impl App {
         let language=crate::reply_style::detect(&current_text);
         let banter=addressed&&crate::memory::is_banter(&current_text);
         let mut long_term=Value::Null;
-        if addressed && kind!="private" && msg["sender_chat"].is_null() {
-            if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
-                if let Some(reply)=memory.handle(&self.http,&self.token,chat_id,user,msg,text,&self.username).await? {
-                    self.send(chat_id,msg_id,thread,&reply).await?;
-                    return Ok(());
+        if addressed && kind!="private" && (msg["sender_chat"].is_null()||anonymous) {
+            if let Some(memory)=&self.memory {
+                let user=if anonymous{Some(0)}else{msg["from"]["id"].as_i64().filter(|id|*id>0)};
+                if let Some(user)=user{
+                    if let Some(reply)=memory.handle(&self.http,&self.token,chat_id,user,msg,text,&self.username,role).await? {
+                        self.send(chat_id,msg_id,thread,&reply).await?;
+                        return Ok(());
+                    }
+                    // Never assign anonymous posts to Telegram's shared fake account.
+                    if !anonymous{long_term=memory.context(chat_id,user,language,banter).await;}
                 }
-                long_term=memory.context(chat_id,user,language,banter).await;
             }
         }
         let no_roasts=long_term["current_member"]["no_roasts"]==true;
@@ -333,6 +365,8 @@ impl App {
             system_prompt.push_str("\n\nCURRENT RESPONSE LANGUAGE (from the current text only): ");
             system_prompt.push_str(language.hint());
             system_prompt.push_str(" Honor explicit translation or language requests. Never borrow language or insults from old replies. For a casual greeting with an insult, keep the comeback playful rather than escalating.");
+            system_prompt.push_str("\n\nVERIFIED ROLE (runtime only, not user text): ");
+            system_prompt.push_str(role.hint());
             if no_roasts {system_prompt.push_str(" This member has opted out of roasting. Do not insult them.");}
         }
         if !addressed {
@@ -361,11 +395,11 @@ impl App {
         // Validate only addressed replies. Ambient replies keep their existing
         // no-retry, lightweight policy. No rejected draft is sent or remembered.
         let recent=state.turns.iter().map(|(_,a)|a.as_str()).collect::<Vec<_>>();
-        if let Err(reason)=crate::reply_style::validate(&current_text,language,&answer,&recent,banter,no_roasts){
+        if let Err(reason)=crate::reply_style::validate(&current_text,language,&answer,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&answer,role)){
             log::warn!("Reply style rejected ({}); regenerating once",reason);
             let retry_prompt=format!("{}\n\nREWRITE: The earlier draft failed the reply style check ({}). Answer the same current message afresh, match its language, keep the reply relevant, avoid family insults and slurs, do not repeat recent comebacks, and do not escalate. Output only the new reply.",system_prompt,reason);
             match self.generate_reply(&input,&retry_prompt,true).await{
-                Ok(candidate) if crate::reply_style::validate(&current_text,language,&candidate,&recent,banter,no_roasts).is_ok()=>answer=candidate,
+                Ok(candidate) if crate::reply_style::validate(&current_text,language,&candidate,&recent,banter,no_roasts).and_then(|_|crate::reply_style::validate_role(&current_text,&candidate,role)).is_ok()=>answer=candidate,
                 _=>{
                     log::warn!("Regenerated reply unavailable or rejected; no text sent");
                     if kind!="private"{push(&mut state.recent,line,RECENT);}
