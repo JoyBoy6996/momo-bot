@@ -220,6 +220,35 @@ impl App {
         let body: Value = res.json().await.map_err(|_| anyhow!("Invalid Grok response"))?;
         parse_research_response(&body)
     }
+    async fn generate_reply(&self, input:&str, system_prompt:&str, addressed:bool)->Result<String>{
+        // Unsolicited comments never spend live-search credits.
+        let tavily=if addressed{self.tavily_key.as_deref()}else{None};
+        let max_tokens=if addressed{self.max_tokens}else{self.max_tokens.min(768)};
+        match self.provider.as_str() {
+            "cloudflare"=>{
+                let account=self.cloudflare_account.as_deref().context("Cloudflare account not configured")?;
+                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,max_tokens,tavily,input,system_prompt).await;
+                match (result,&self.gemini_fallback){
+                    (Err(err),Some((key,model,tokens))) if crate::cloudflare::can_fallback(&err)=>{
+                        log::warn!("{}; using explicitly configured Gemini fallback",err);
+                        crate::gemini::reply(&self.http,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,input,system_prompt).await
+                    }
+                    (result,_)=>result,
+                }
+            }
+            "gemini"=>{
+                let result=crate::gemini::reply(&self.http,&self.key,&self.model,max_tokens,tavily,input,system_prompt).await;
+                match (result,&self.cloudflare_fallback,self.cloudflare_account.as_deref()){
+                    (Err(err),Some((key,model,tokens)),Some(account)) if crate::gemini::can_fallback(&err)=>{
+                        log::warn!("{}; switching to Cloudflare fallback for this reply",err);
+                        crate::cloudflare::reply(&self.http,account,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,input,system_prompt).await
+                    }
+                    (result,_,_)=>result,
+                }
+            },
+            _=>self.grok(input,system_prompt,addressed).await,
+        }
+    }
     async fn handle(&self, msg: &Value) -> Result<()> {
         let kind = msg["chat"]["type"].as_str().unwrap_or("");
         if !matches!(kind,"private"|"group"|"supergroup") || msg["from"]["is_bot"] == true { return Ok(()); }
@@ -273,6 +302,9 @@ impl App {
             if kind!="private" {push(&mut state.recent,line.clone(),RECENT);}
             if topic_context.is_none(){return Ok(());}
         }
+        let current_text=crate::reply_style::clean(text,&self.username);
+        let language=crate::reply_style::detect(&current_text);
+        let banter=addressed&&crate::memory::is_banter(&current_text);
         let mut long_term=Value::Null;
         if addressed && kind!="private" && msg["sender_chat"].is_null() {
             if let (Some(memory),Some(user))=(&self.memory,msg["from"]["id"].as_i64().filter(|id|*id>0)) {
@@ -280,9 +312,10 @@ impl App {
                     self.send(chat_id,msg_id,thread,&reply).await?;
                     return Ok(());
                 }
-                long_term=memory.context(chat_id,user).await;
+                long_term=memory.context(chat_id,user,language,banter).await;
             }
         }
+        let no_roasts=long_term["current_member"]["no_roasts"]==true;
         let quote = msg["reply_to_message"]["text"].as_str().map(|reply| {
             format!("{}: {}",sender(&msg["reply_to_message"]),bounded(reply,1500))
         });
@@ -296,38 +329,18 @@ impl App {
             Some(memory)=>memory.system_prompt().await,
             None=>crate::personality::SYSTEM_PROMPT.to_owned(),
         };
+        if addressed {
+            system_prompt.push_str("\n\nCURRENT RESPONSE LANGUAGE (from the current text only): ");
+            system_prompt.push_str(language.hint());
+            system_prompt.push_str(" Honor explicit translation or language requests. Never borrow language or insults from old replies. For a casual greeting with an insult, keep the comeback playful rather than escalating.");
+            if no_roasts {system_prompt.push_str(" This member has opted out of roasting. Do not insult them.");}
+        }
         if !addressed {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(crate::topic::PROMPT);
         }
-        // Unsolicited comments never spend live-search credits.
-        let tavily=if addressed{self.tavily_key.as_deref()}else{None};
-        let max_tokens=if addressed{self.max_tokens}else{self.max_tokens.min(768)};
-        let answer_result = match self.provider.as_str() {
-            "cloudflare"=>{
-                let account=self.cloudflare_account.as_deref().context("Cloudflare account not configured")?;
-                let result=crate::cloudflare::reply(&self.http,account,&self.key,&self.model,max_tokens,tavily,&input,&system_prompt).await;
-                match (result,&self.gemini_fallback){
-                    (Err(err),Some((key,model,tokens))) if crate::cloudflare::can_fallback(&err)=>{
-                        log::warn!("{}; using explicitly configured Gemini fallback",err);
-                        crate::gemini::reply(&self.http,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,&input,&system_prompt).await
-                    }
-                    (result,_)=>result,
-                }
-            }
-            "gemini"=>{
-                let result=crate::gemini::reply(&self.http,&self.key,&self.model,max_tokens,tavily,&input,&system_prompt).await;
-                match (result,&self.cloudflare_fallback,self.cloudflare_account.as_deref()){
-                    (Err(err),Some((key,model,tokens)),Some(account)) if crate::gemini::can_fallback(&err)=>{
-                        log::warn!("{}; switching to Cloudflare fallback for this reply",err);
-                        crate::cloudflare::reply(&self.http,account,key,model,if addressed{*tokens}else{(*tokens).min(768)},tavily,&input,&system_prompt).await
-                    }
-                    (result,_,_)=>result,
-                }
-            },
-            _=>self.grok(&input,&system_prompt,addressed).await,
-        };
-        let answer = match answer_result {
+        let answer_result=self.generate_reply(&input,&system_prompt,addressed).await;
+        let mut answer = match answer_result {
             Ok(answer) => answer,
             Err(err) => {
                 log::warn!("AI request failed: {}",err);
@@ -344,6 +357,21 @@ impl App {
             // No webhook retry or fallback chatter for unsolicited messages;
             // do not mistake ambient comments for addressed user/assistant turns.
             return Ok(());
+        }
+        // Validate only addressed replies. Ambient replies keep their existing
+        // no-retry, lightweight policy. No rejected draft is sent or remembered.
+        let recent=state.turns.iter().map(|(_,a)|a.as_str()).collect::<Vec<_>>();
+        if let Err(reason)=crate::reply_style::validate(&current_text,language,&answer,&recent,banter,no_roasts){
+            log::warn!("Reply style rejected ({}); regenerating once",reason);
+            let retry_prompt=format!("{}\n\nREWRITE: The earlier draft failed the reply style check ({}). Answer the same current message afresh, match its language, keep the reply relevant, avoid family insults and slurs, do not repeat recent comebacks, and do not escalate. Output only the new reply.",system_prompt,reason);
+            match self.generate_reply(&input,&retry_prompt,true).await{
+                Ok(candidate) if crate::reply_style::validate(&current_text,language,&candidate,&recent,banter,no_roasts).is_ok()=>answer=candidate,
+                _=>{
+                    log::warn!("Regenerated reply unavailable or rejected; no text sent");
+                    if kind!="private"{push(&mut state.recent,line,RECENT);}
+                    return Ok(());
+                }
+            }
         }
         self.send(chat_id,msg_id,thread,&answer).await?;
         let remembered = match quote {
