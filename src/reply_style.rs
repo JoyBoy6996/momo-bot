@@ -105,6 +105,12 @@ pub fn validate_role(input:&str,answer:&str,role:crate::group_role::Role)->Resul
     if crate::memory::strong_attack(answer)||(input.chars().count()<=200&&strong){return Err("protected group role: excessive roast");}
     Ok(())
 }
+// For direct banter outside the rare-sharp gate, apply the gentle reply
+// restrictions without changing actual Telegram authority or memory scores.
+pub fn validate_soft_banter(input:&str,answer:&str,banter:bool,sharp_allowed:bool)->Result<(),&'static str>{
+    if !banter||sharp_allowed{return Ok(());}
+    validate_role(input,answer,crate::group_role::Role::Owner).map_err(|_|"sweetness-first banter: excessive roast")
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -121,6 +127,12 @@ mod tests{
         assert!(detect("ఏంటి").allows("telugu"));
         assert!(validate("Translate this in Hindi",detect("Translate this in Hindi"),"नमस्ते",&[],false,false).is_ok());
         assert!(validate("hello",detect("hello"),"Hey! What's up?",&[],false,false).is_ok());
+    }
+    #[test] fn gentle_banter_default(){
+        assert!(validate_soft_banter("fuck you","Fuck off, try harder.",true,false).is_err());
+        assert!(validate_soft_banter("fuck you","Someone is feeling grumpy.",true,false).is_ok());
+        assert!(validate_soft_banter("fuck you","Fuck off, try harder.",true,true).is_ok());
+        assert!(validate_soft_banter("What does fuck mean?","It is strong profanity.",false,false).is_ok());
     }
     #[test] fn role_guard_keeps_admin_roasts_but_protects_owner(){
         use crate::group_role::Role;
